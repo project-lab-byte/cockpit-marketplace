@@ -1,5 +1,7 @@
 # Cockpit Marketplace · E-commerce
 
+**🔗 Acesse:** https://project-lab-byte.github.io/cockpit-marketplace/
+
 Painel web para diretoria e gerência acompanharem os pedidos de **e-commerce / marketplace** a partir da extração do **Senior WMS**.
 
 - **Data de referência:** `Emitido em` (data de emissão do pedido de e-commerce) — todos os filtros de período usam esse campo.

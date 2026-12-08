@@ -1,0 +1,10 @@
+# Dados operacionais NÃO vão para o repositório (repo público)
+data/raw/
+data/*.json
+data/*.csv
+*.xlsx
+
+node_modules/
+.claude/
+.DS_Store
+Thumbs.db

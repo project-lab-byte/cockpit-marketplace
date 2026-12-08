@@ -82,6 +82,7 @@
     </div>
     <nav class="nav" id="nav">
       <button title="Visão geral" aria-label="Visão geral" data-view="overview" class="active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span class="lbl">Visão geral</span></button>
+      <button title="Canais de venda" aria-label="Canais de venda" data-view="channels"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16l-1.5 9.5a2 2 0 0 1-2 1.5h-9a2 2 0 0 1-2-1.5z"/><path d="M8.5 7a3.5 3.5 0 0 1 7 0"/><path d="M9 12h6"/></svg><span class="lbl">Canais de venda</span></button>
       <button title="SLA D+2" aria-label="SLA D+2" data-view="sla"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="lbl">SLA D+2</span></button>
       <button title="Expedição & Capacidade" aria-label="Expedição & Capacidade" data-view="capacity"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4M8 15l2.5 2.5L16 13"/></svg><span class="lbl">Expedição &amp; Capacidade</span></button>
       <button title="Transportadoras" aria-label="Transportadoras" data-view="carriers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h11v10H3zM14 9h4l3 3v4h-7"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="18" r="2"/></svg><span class="lbl">Transportadoras</span></button>
@@ -93,7 +94,7 @@
       <div class="src" id="srcInfo">Nenhuma base carregada</div>
       <div class="side-user" id="sideUser"></div>
       <div class="side-actions">
-        <button class="icon-btn" id="btnUpload" title="Importar nova base (CSV do WMS)" aria-label="Importar nova base">
+        <button class="icon-btn" id="btnUpload" title="Importar bases (CSV do WMS e ZSD377)" aria-label="Importar nova base">
           <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M8 3h11l7 7v17a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" fill="#1d7a46"/><path d="M19 3v5a2 2 0 0 0 2 2h5z" fill="#5fbf86"/><path d="M11.5 15l3.2 4.5-3.4 4.5h2.6l2.1-3 2.1 3h2.6l-3.4-4.5 3.2-4.5h-2.6l-1.9 2.8-1.9-2.8z" fill="#fff"/></svg>
         </button>
         <button class="icon-btn" id="btnTheme" title="Alternar tema claro/escuro" aria-label="Alternar tema">
@@ -102,7 +103,7 @@
         </button>
         <button class="icon-btn" id="btnLogout" title="Sair" aria-label="Sair"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l5-5-5-5M15 12H3"/></svg></button>
       </div>
-      <input type="file" id="fileInput" accept=".csv,text/csv" hidden>
+      <input type="file" id="fileInput" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" multiple hidden>
     </div>
   </aside>
   <div class="scrim" id="scrim"></div>
@@ -134,6 +135,7 @@
       </div>
       <div class="f"><span class="lbl">De</span><input type="date" class="ctrl" id="fFrom"></div>
       <div class="f"><span class="lbl">Até</span><input type="date" class="ctrl" id="fTo"></div>
+      <div class="f" id="fCanalWrap" hidden><span class="lbl">Canal</span><div class="ms" data-key="canal"></div></div>
       <div class="f"><span class="lbl">Operação</span><div class="ms" data-key="op"></div></div>
       <div class="f"><span class="lbl">Transportadora</span><div class="ms" data-key="transp"></div></div>
       <div class="f"><span class="lbl">Regra SLA</span>
@@ -147,13 +149,14 @@
       <div class="empty" id="empty" hidden>
         <div class="drop" id="drop">
           <img src="assets/logo.svg" alt="" width="56" height="56" style="margin-bottom:10px">
-          <h2>Carregue a extração do Senior WMS</h2>
-          <p>Arraste o arquivo <b>.csv</b> aqui ou clique para selecionar.</p>
-          <p class="note">Somente pedidos com <b>Canal de Venda = MARKETPLACE</b> são carregados. O arquivo é processado <b>localmente no seu navegador</b> — nenhum dado é enviado para servidores.<br>A base fica salva neste navegador até você carregar uma nova extração.</p>
+          <h2>Carregue as bases</h2>
+          <p>Arraste a extração do Senior WMS (<b>.csv</b>) e a ZSD377 do SAP (<b>.xlsx</b> ou .csv) — juntas ou uma de cada vez.</p>
+          <p class="note">Os pedidos marketplace são identificados pela Remessa na ZSD377 (Marketplace 1, 2 e 3 · centros B123 e B125). O arquivo é processado <b>localmente no seu navegador</b> — nenhum dado é enviado para servidores.<br>A base fica salva neste navegador até você carregar uma nova extração.</p>
         </div>
       </div>
 
       <section class="view" id="v-overview"></section>
+      <section class="view" id="v-channels" hidden></section>
       <section class="view" id="v-sla" hidden></section>
       <section class="view" id="v-capacity" hidden></section>
       <section class="view" id="v-carriers" hidden></section>

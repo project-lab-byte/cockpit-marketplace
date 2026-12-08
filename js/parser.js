@@ -134,3 +134,23 @@ export function onlyMarketplace(matrix) {
   const body = matrix.slice(1).filter((r) => (r[idx] || '').trim().toUpperCase() === MARKETPLACE);
   return { matrix: [matrix[0], ...body], total: matrix.length - 1, kept: body.length };
 }
+
+/** Operações (classificação) dos centros marketplace B123 e B125 no WMS. */
+export const MKP_OPS = ['B123_B110', 'B124_B110'];
+
+/**
+ * Escopo guardado na carga do WMS: pedidos com Canal de Venda = MARKETPLACE e todos os pedidos das
+ * operações B123_B110 / B124_B110 (no WMS o canal vem vazio na maioria deles). O que é marketplace
+ * de fato é decidido depois, no cruzamento com a ZSD377 pela Remessa.
+ */
+export function scopeWms(matrix) {
+  const iCanal = matrix[0].findIndex((h) => COLS[norm(h)] === 'canal');
+  const iCls = matrix[0].findIndex((h) => COLS[norm(h)] === 'cls');
+  if (iCanal < 0) throw new Error('A extração não tem a coluna "Canal de Venda".');
+  const body = matrix.slice(1).filter((r) => (r[iCanal] || '').trim().toUpperCase() === MARKETPLACE
+    || MKP_OPS.includes((/^(B\d{3}_B\d{3})/.exec((r[iCls] || '').trim()) || [])[1]));
+  return { matrix: [matrix[0], ...body], total: matrix.length - 1, kept: body.length };
+}
+
+/** É o cabeçalho da extração do WMS? */
+export const isWmsHeader = (header) => header.some((h) => COLS[norm(h)] === 'pedido') && header.some((h) => COLS[norm(h)] === 'emi');

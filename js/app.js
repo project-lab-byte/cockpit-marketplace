@@ -1,4 +1,6 @@
-import { parseCSV, normalize, anonymizeMatrix, onlyMarketplace, MARKETPLACE, dayStart, DAY } from './parser.js';
+import { parseCSV, normalize, anonymizeMatrix, scopeWms, isWmsHeader, MARKETPLACE, dayStart, DAY } from './parser.js';
+import { treatSap, sapIndex, sapRecords, isSapHeader, remKey } from './sap.js';
+import { readXlsx, isZip } from './xlsx.js';
 import { applySla, refNow, summarize, groupBy, median, quantile, mean, stageTimes, pipelineStage, PIPELINE_ORDER, SLA_TARGET, addDays } from './metrics.js';
 import { fetchPublished, publish, checkToken, getToken, saveToken, clearToken, extractionTime, freshness, ago, FRESH } from './publish.js';
 import { requireLogin, logout, displayName } from './auth.js';
@@ -14,7 +16,8 @@ const state = {
   view: 'overview',
   rule: LS('rule') || 'corridos',
   preset: 'all', from: null, to: null,
-  sel: { op: null, transp: null }, // Set ou null (= todos)
+  sel: { canal: null, op: null, transp: null }, // Set ou null (= todos)
+  sap: null, // ZSD377 tratada { cols, rows }
   options: {},
   cap: LS('cap') || { wd: 1500, sat: 700, sun: 0 },
   weekStart: null,
@@ -29,6 +32,7 @@ const STATE_LABEL = { ok: 'Expedido no prazo', late: 'Expedido fora do prazo', o
 const WD = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 const VIEWS = {
   overview: ['Visão geral', 'Pedidos marketplace · data de referência: <b>Emitido em</b> · SLA D+2 (48h)'],
+  channels: ['Canais de venda', 'Pedidos, faturamento e SLA D+2 por canal (Equipe Vendas da ZSD377) · data de referência: <b>Emitido em</b>'],
   sla: ['SLA D+2', 'Cumprimento do prazo de expedição de 2 dias a partir da emissão'],
   capacity: ['Expedição & Capacidade', 'Volume expedido por dia frente à capacidade da operação e à demanda que vence em D+2'],
   carriers: ['Transportadoras', 'Desempenho e carteira por transportadora'],
@@ -87,58 +91,116 @@ async function loadInitial() {
   let saved = null;
   try { saved = await idbGet('dataset'); } catch (e) { console.warn('IndexedDB indisponível', e); }
   const localNewer = saved?.matrix && saved.meta?.unpublished && (!pub || (saved.meta.loadedAt || 0) > (pub.meta.publishedAt || 0));
-  if (localNewer) return ingest(saved.matrix, saved.meta);
-  if (pub) return ingest(pub.matrix, { ...pub.meta, origin: 'published' });
-  if (saved?.matrix) return ingest(saved.matrix, saved.meta);
+  if (localNewer) return ingest(saved.matrix, saved.meta, saved.sap);
+  if (pub) return ingest(pub.matrix, { ...pub.meta, origin: 'published' }, pub.sap);
+  if (saved?.matrix) return ingest(saved.matrix, saved.meta, saved.sap);
   try {
     const r = await fetch('data/dataset.json', { cache: 'no-store' });
-    if (r.ok) { const j = await r.json(); return ingest(j.matrix, { ...j.meta, origin: 'build' }); }
+    if (r.ok) { const j = await r.json(); return ingest(j.matrix, { ...j.meta, origin: 'build' }, j.sap); }
   } catch (e) { /* sem base */ }
   showEmpty();
 }
 
-async function handleFile(file) {
+const decodeText = (buf) => { try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { return new TextDecoder('windows-1252').decode(buf); } };
+
+/**
+ * Importa um ou mais arquivos: a extração do WMS (.csv) e/ou a ZSD377 do SAP (.xlsx ou .csv).
+ * O tipo é reconhecido pelo cabeçalho; o arquivo que não vier mantém a versão já carregada.
+ */
+async function handleFiles(list) {
+  const files = [...list];
+  if (!files.length) return;
   $('#loading').hidden = false;
   try {
-    const buf = await file.arrayBuffer();
-    let text;
-    try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { text = new TextDecoder('windows-1252').decode(buf); }
-    const mk = onlyMarketplace(anonymizeMatrix(parseCSV(text)));
-    if (!mk.kept) throw new Error('nenhum pedido com Canal de Venda = MARKETPLACE foi encontrado nesta extração.');
-    const matrix = mk.matrix;
-    const meta = { file: file.name, loadedAt: Date.now(), totalRows: mk.total, unpublished: true, origin: 'local' };
-    ingest(matrix, meta);
-    await idbSet('dataset', { matrix, meta }).catch((e) => console.warn(e));
+    let matrix = state.matrix || null, sap = state.sap || null;
+    const meta = { ...(state.source || {}) };
+    ['rows', 'publishedAt', 'publishedBy'].forEach((k) => delete meta[k]);
+    const done = [];
+    for (const file of files) {
+      const buf = await file.arrayBuffer();
+      const m = isZip(buf) ? await readXlsx(buf) : parseCSV(decodeText(buf));
+      if (!m.length) throw new Error(`"${file.name}" está vazio.`);
+      if (isSapHeader(m[0])) {
+        const t = treatSap(m);
+        if (!t.kept) throw new Error(`a ZSD377 "${file.name}" não tem linhas de Marketplace 1/2/3 nos centros B123/B125.`);
+        sap = { cols: t.cols, rows: t.rows };
+        Object.assign(meta, { sapFile: file.name, sapTotalRows: t.total, sapExtractedAt: file.lastModified || Date.now() });
+        done.push(`ZSD377: ${fmtInt(t.kept)} linhas marketplace`);
+      } else if (isWmsHeader(m[0])) {
+        const sc = scopeWms(anonymizeMatrix(m));
+        if (!sc.kept) throw new Error(`a extração "${file.name}" não tem pedidos dos centros marketplace.`);
+        matrix = sc.matrix;
+        Object.assign(meta, { file: file.name, totalRows: sc.total });
+        delete meta.extractedAt;
+        done.push(`WMS: ${fmtInt(sc.total)} linhas`);
+      } else throw new Error(`"${file.name}" não parece ser a extração do WMS nem a ZSD377.`);
+    }
+    if (!matrix) {
+      state.sap = sap;
+      alert('ZSD377 lida. Agora carregue também a extração do Senior WMS para cruzar as Remessas.');
+      return;
+    }
+    Object.assign(meta, { loadedAt: Date.now(), unpublished: true, origin: 'local' });
+    if (!ingest(matrix, meta, sap)) return;
+    await idbSet('dataset', { matrix, sap, meta }).catch((e) => console.warn(e));
+    toast(done.join(' · ') + (sap ? '' : ' — carregue a ZSD377 para ver os canais'));
     openPublish(true);
   } catch (e) {
     alert('Não foi possível ler o arquivo: ' + e.message);
   } finally { $('#loading').hidden = true; }
 }
 
-function ingest(matrix, meta = {}) {
-  matrix = onlyMarketplace(anonymizeMatrix(matrix)).matrix; // garante escopo e privacidade também em bases antigas
+/**
+ * Monta a base do painel. Marketplace = remessa presente na ZSD377 tratada (Marketplace 1/2/3, centros
+ * B123/B125) ou, sem correspondência no SAP, Canal de Venda = MARKETPLACE no WMS.
+ */
+function ingest(matrix, meta = {}, sap = null) {
+  matrix = scopeWms(anonymizeMatrix(matrix)).matrix; // garante escopo e privacidade também em bases antigas
   state.matrix = matrix;
-  state.all = normalize(matrix).filter((r) => r.canal === MARKETPLACE); // escopo: somente marketplace
+  state.sap = sap?.rows?.length ? sap : null;
+  const idx = sapIndex(state.sap);
+  const recs = normalize(matrix);
+  const kept = [], pubRows = [matrix[0]], seen = new Set();
+  state.wmsKeys = new Set();
+  recs.forEach((r, i) => {
+    const key = remKey(r.pedido);
+    state.wmsKeys.add(key);
+    const s = idx.get(key);
+    if (!s && r.canal !== MARKETPLACE) return;
+    r.wmsCanal = r.canal;
+    r.canal = s ? s.canal : 'Não identificado';
+    r.esc = s ? s.esc : '–';
+    r.valor = s && !seen.has(key) ? s.valor : 0; // valor da remessa conta uma vez
+    r.sapStatus = s ? s.sapStatus : '';
+    r.viaSap = !!s;
+    seen.add(key);
+    kept.push(r);
+    pubRows.push(matrix[i + 1]);
+  });
+  state.all = kept;
+  state.pubMatrix = pubRows; // o que vai para a base publicada: só os pedidos marketplace
   state.now = refNow(state.all);
   state.source = { ...meta, totalRows: meta.totalRows ?? matrix.length - 1, rows: state.all.length, extractedAt: meta.extractedAt || extractionTime(meta.file, state.now) };
-  if (!state.all.length) { showEmpty(); alert('Nenhum pedido com Canal de Venda = MARKETPLACE nesta base.'); return; }
+  if (!state.all.length) { showEmpty(); alert('Nenhum pedido marketplace nesta base. Carregue a extração do WMS e a ZSD377 do mesmo período.'); return false; }
   // opções dos filtros
   const count = (k) => { const m = new Map(); state.all.forEach((r) => m.set(r[k], (m.get(r[k]) || 0) + 1)); return [...m].sort((a, b) => b[1] - a[1]).map(([value, n]) => ({ value, n })); };
-  state.options = { op: count('op'), transp: count('transp') };
+  state.options = { canal: count('canal'), op: count('op'), transp: count('transp') };
   const saved = LS('filters');
   const keep = (k, arr) => (arr ? new Set(arr.filter((v) => state.options[k].some((o) => o.value === v))) : null);
-  ['op', 'transp'].forEach((k) => { state.sel[k] = saved ? keep(k, saved[k]) : null; if (state.sel[k] && !state.sel[k].size) state.sel[k] = null; });
+  ['canal', 'op', 'transp'].forEach((k) => { state.sel[k] = saved ? keep(k, saved[k]) : null; if (state.sel[k] && !state.sel[k].size) state.sel[k] = null; });
   state.preset = (saved && saved.preset) || 'all';
   if (state.preset === 'custom' && saved.from) { state.from = saved.from; state.to = saved.to; } else applyPreset(state.preset);
   state.weekStart = weekOf(state.now);
   applySla(state.all, state.rule, state.now);
   $('#empty').hidden = true;
   $('#filters').hidden = false;
+  $('#fCanalWrap').hidden = !state.sap;
   $('#srcInfo').innerHTML = `<b>${esc(meta.file || 'Base')}</b><br>${fmtInt(state.all.length)} pedidos marketplace · dados até ${dt(state.now)}`;
   hideBanner();
   renderStatus();
   buildFilters();
   render();
+  return true;
 }
 
 // ---------------------------------------------------------------- selo de atualização e publicação
@@ -149,7 +211,7 @@ function renderStatus() {
   const lvl = freshness(s.extractedAt);
   const label = { good: 'Base atualizada', warn: 'Base com atraso', bad: 'Base desatualizada' }[lvl];
   const who = s.publishedBy ? ` por ${esc(s.publishedBy)}` : '';
-  const tip = [`Arquivo: ${s.file || '–'}`, `Extraída do WMS: ${dt(s.extractedAt)}`, s.publishedAt ? `Publicada${s.publishedBy ? ' por ' + s.publishedBy : ''}: ${dt(s.publishedAt)}` : 'Ainda não publicada para o time', `Verde até ${FRESH.greenH} h · amarelo até ${FRESH.yellowH} h`].join('\n');
+  const tip = [`Arquivo: ${s.file || '–'}`, `Extraída do WMS: ${dt(s.extractedAt)}`, s.sapFile ? `ZSD377: ${s.sapFile} (${dt(s.sapExtractedAt)})` : 'ZSD377 não carregada', s.publishedAt ? `Publicada${s.publishedBy ? ' por ' + s.publishedBy : ''}: ${dt(s.publishedAt)}` : 'Ainda não publicada para o time', `Verde até ${FRESH.greenH} h · amarelo até ${FRESH.yellowH} h`].join('\n');
   const local = s.unpublished
     ? `<button class="pill pill-local" id="stPub" title="Esta base está só neste navegador. Clique para publicar para o time.">● Só neste navegador · Publicar</button>` : '';
   box.innerHTML = `<button class="pill pill-${lvl}" id="stFresh" title="${esc(tip)}"><span class="pill-dot"></span><span><b>${label}</b> · extraída ${ago(s.extractedAt)}</span></button>
@@ -178,11 +240,11 @@ async function checkForUpdate(manual = false) {
   if (!pub) { if (manual) toast('Nenhuma base publicada ainda.'); return; }
   const t = pub.meta.publishedAt || 0;
   if (t > cur && !(state.source?.unpublished && (state.source.loadedAt || 0) > t)) {
-    if (manual) { ingest(pub.matrix, { ...pub.meta, origin: 'published' }); toast('Base atualizada ✓'); return; }
+    if (manual) { ingest(pub.matrix, { ...pub.meta, origin: 'published' }, pub.sap); toast('Base atualizada ✓'); return; }
     if (t === lastSeenPub) return;
     lastSeenPub = t;
     showBanner('info', `<b>Nova base disponível</b> — publicada${pub.meta.publishedBy ? ' por ' + esc(pub.meta.publishedBy) : ''} em ${dt(t)} (extraída ${ago(pub.meta.extractedAt || t)}).`,
-      { label: 'Atualizar agora', fn: () => ingest(pub.matrix, { ...pub.meta, origin: 'published' }) });
+      { label: 'Atualizar agora', fn: () => ingest(pub.matrix, { ...pub.meta, origin: 'published' }, pub.sap) });
   } else if (manual) toast('Você já está vendo a base mais recente.');
 }
 setInterval(() => document.visibilityState === 'visible' && checkForUpdate(), 120000);
@@ -201,7 +263,7 @@ function openPublish(afterImport) {
   const s = state.source;
   const token = getToken();
   $('#pubIntro').innerHTML = afterImport
-    ? `<b>Base carregada:</b> ${fmtInt(s.rows)} pedidos marketplace (de ${fmtInt(s.totalRows)} linhas da extração). Por enquanto ela está só neste navegador.`
+    ? `<b>Base carregada:</b> ${fmtInt(s.rows)} pedidos marketplace${state.sap ? ' com canal de venda da ZSD377' : ''} (de ${fmtInt(s.totalRows)} linhas da extração). Por enquanto ela está só neste navegador.`
     : `Envie a base atual (${fmtInt(s.rows)} pedidos marketplace) para que todo o time veja os mesmos números.`;
   $('#pubTokenBox').hidden = !!token;
   $('#pubTokenOk').hidden = !token;
@@ -228,10 +290,10 @@ async function doPublish() {
     if (!token) { token = typed; if ($('#pubRemember').checked) saveToken(token); }
     const meta = { ...state.source, unpublished: false, origin: 'published', publishedAt: Date.now(), publishedBy: name };
     delete meta.rows;
-    const payload = { meta, matrix: state.matrix };
+    const payload = { meta, matrix: state.pubMatrix, sap: state.sap };
     await publish(token, payload);
     state.source = { ...state.source, ...meta };
-    await idbSet('dataset', { matrix: state.matrix, meta }).catch(() => {});
+    await idbSet('dataset', { matrix: state.matrix, sap: state.sap, meta }).catch(() => {});
     lastSeenPub = meta.publishedAt;
     $('#pubDialog').close();
     renderStatus();
@@ -275,7 +337,7 @@ function applyPreset(p) {
 
 function saveFilters() {
   const ser = (s) => (s ? [...s] : null);
-  LS('filters', { op: ser(state.sel.op) || [], transp: ser(state.sel.transp) || [], preset: state.preset, from: state.from, to: state.to });
+  LS('filters', { canal: ser(state.sel.canal) || [], op: ser(state.sel.op) || [], transp: ser(state.sel.transp) || [], preset: state.preset, from: state.from, to: state.to });
 }
 
 function buildFilters() {
@@ -325,7 +387,7 @@ document.addEventListener('click', () => $$('.ms.open').forEach((m) => m.classLi
 
 function dimMatch(r) {
   const s = state.sel;
-  return (!s.op || s.op.has(r.op)) && (!s.transp || s.transp.has(r.transp));
+  return (!s.canal || s.canal.has(r.canal)) && (!s.op || s.op.has(r.op)) && (!s.transp || s.transp.has(r.transp));
 }
 /** Pedidos do período (por Emitido em) + filtros de dimensão. */
 const filtered = () => state.all.filter((r) => r.emiDay != null && r.emiDay >= state.from && r.emiDay <= state.to && dimMatch(r));
@@ -403,7 +465,7 @@ function render() {
   $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.view === state.view));
   $$('.view').forEach((v) => (v.hidden = v.id !== 'v-' + state.view));
   const F = filtered();
-  const fn = { overview: renderOverview, sla: renderSla, capacity: renderCapacity, carriers: renderCarriers, ops: renderOps, backlog: renderBacklog, data: renderData }[state.view];
+  const fn = { overview: renderOverview, channels: renderChannels, sla: renderSla, capacity: renderCapacity, carriers: renderCarriers, ops: renderOps, backlog: renderBacklog, data: renderData }[state.view];
   fn($('#v-' + state.view), F);
 }
 
@@ -547,8 +609,145 @@ function insights(F, S, B, carriers) {
     const oldest = F.filter((r) => r.state === 'overdue').reduce((m, r) => Math.max(m, r.age || 0), 0);
     add('bad', `<b>${fmtInt(S.overdue)}</b> pedidos em aberto já venceram o prazo; o mais antigo tem ${oldest} dias desde a emissão.`);
   }
+  if (state.sap) {
+    const ch = [...groupBy(F.filter((r) => r.state !== 'cancel' && r.canal !== 'Não identificado'), (r) => r.canal)].map(([k, rs]) => [k, rs.length]).sort((a, b) => b[1] - a[1]);
+    const n = ch.reduce((s, c) => s + c[1], 0);
+    if (ch.length >= 2) add('info', `Canais: <b>${esc(ch[0][0])}</b> (${fmtPct(ch[0][1] / n, 0)}) e <b>${esc(ch[1][0])}</b> (${fmtPct(ch[1][1] / n, 0)}) lideram os pedidos — detalhes em <a href="#channels">Canais de venda</a>.`);
+  }
   const mono = F.filter((r) => r.state !== 'cancel').length;
   if (mono) add('info', `${fmtPct(F.filter((r) => r.state !== 'cancel' && r.sku === 1).length / mono, 0)} dos pedidos são mono-SKU — perfil típico de e-commerce, favorece separação em onda/batch picking.`);
+  return out.join('') || '<div class="note">Sem dados suficientes no recorte.</div>';
+}
+
+// ---------------------------------------------------------------- Canais de venda
+const brl = (v, compact = true) => {
+  if (v == null || isNaN(v)) return '–';
+  if (compact && Math.abs(v) >= 1e6) return 'R$ ' + fmtNum(v / 1e6, 2) + ' mi';
+  if (compact && Math.abs(v) >= 1e4) return 'R$ ' + fmtNum(v / 1e3, 0) + ' mil';
+  return 'R$ ' + fmtInt(v);
+};
+// cor fixa por canal (ordem de volume na base inteira) — filtros não repintam os canais
+const CH_COLORS = ['var(--series-1)', 'var(--series-2)', 'var(--series-3)', 'var(--series-4)'];
+const OTHERS = 'Outros canais';
+function channelColorMap() {
+  const top = state.options.canal.filter((o) => o.value !== 'Não identificado').slice(0, CH_COLORS.length).map((o) => o.value);
+  return new Map(top.map((v, i) => [v, CH_COLORS[i]]));
+}
+function channelRow(name, rows) {
+  const a = aggRow(name, rows);
+  const v = rows.filter((r) => r.state !== 'cancel' && r.state !== 'noemi');
+  const withVal = v.filter((r) => r.valor > 0);
+  a.esc = rows[0]?.esc || '–';
+  a.gmv = withVal.reduce((s, r) => s + r.valor, 0);
+  a.ticket = withVal.length ? a.gmv / withVal.length : null;
+  return a;
+}
+
+function renderChannels(root, F) {
+  if (!state.sap) {
+    root.innerHTML = `${chipsHtml(F)}<div class="card"><h3>Canais de venda</h3><div class="desc">Os canais vêm da coluna <b>Equipe Vendas</b> da transação SAP ZSD377, cruzada com o WMS pela Remessa.</div>
+      <div class="drop mt" id="drop3">${ICON_SHEET}<p><b>Carregue a ZSD377</b> (.xlsx ou .csv) — arraste aqui ou clique para selecionar</p><p class="note">Filtros aplicados na carga: Esc. Vendas B152, B154 e B155 (Marketplace 1, 2 e 3) e Centro B123 e B125. Dados do cliente (nome, CPF/CNPJ, endereço) não são lidos.</p></div></div>`;
+    bindDrop($('#drop3'));
+    return;
+  }
+  const S = summarize(F);
+  const rows = [...groupBy(F, (r) => r.canal)].map(([k, rs]) => channelRow(k, rs)).filter((r) => r.pedidos || r.s.cancel).sort((a, b) => b.pedidos - a.pedidos);
+  const tot = rows.reduce((s, r) => s + r.pedidos, 0) || 1;
+  rows.forEach((r) => (r.share = r.pedidos / tot));
+  const T = channelRow('Total', F);
+  const named = rows.filter((r) => r.name !== 'Não identificado');
+  const top2 = named.slice(0, 2);
+  const top2Share = top2.reduce((s, r) => s + r.share, 0);
+  const colorOf = channelColorMap();
+  const escRows = [...groupBy(F, (r) => r.esc)].filter(([k]) => k !== '–').map(([k, rs]) => ({ ...channelRow(k, rs), canais: new Set(rs.map((r) => r.canal)).size })).sort((a, b) => a.name.localeCompare(b.name));
+  // remessas da ZSD377 emitidas no período que ainda não aparecem no WMS
+  const pend = sapRecords(state.sap).filter((r) => r.dtRem != null && r.dtRem >= state.from && r.dtRem <= state.to && r.rem && !state.wmsKeys.has(r.rem) && (!state.sel.canal || state.sel.canal.has(r.canal)));
+
+  root.innerHTML = `${chipsHtml(F)}
+  <div class="grid g-kpi">
+    ${kpi('c1', 'Pedidos marketplace', fmtInt(T.pedidos), `${fmtInt(named.length)} canais com venda no recorte`, 'Pedidos válidos (exceto cancelados) emitidos no período, com canal identificado pela ZSD377.')}
+    ${kpi('c2', 'Faturamento (GMV)', brl(T.gmv), 'valor total com impostos', 'Soma de Val.total incl.imp. da ZSD377 dos pedidos válidos do recorte.')}
+    ${kpi('c3', 'Ticket médio', brl(T.ticket, false), 'por pedido', 'Faturamento ÷ pedidos com valor na ZSD377.')}
+    ${kpi('c4', 'SLA D+2 (OTD)', fmtPct(T.otd), `${otdBadge(T.otd)} meta ${fmtPct(SLA_TARGET, 0)}`, 'Expedidos até o fim do dia D+2 ÷ pedidos com resultado definido.')}
+    ${kpi('c5', 'Concentração', fmtPct(top2Share), top2.map((r) => esc(r.name)).join(' + ') || '–', 'Participação dos 2 maiores canais nos pedidos do recorte.')}
+  </div>
+  <div class="grid g2">
+    <div class="card"><h3>Participação por canal</h3><div class="desc">% dos pedidos do recorte · clique para filtrar o painel pelo canal</div><div id="c-share"></div></div>
+    <div class="card"><h3>SLA D+2 por canal</h3><div class="desc">Mesma ordem do volume · clique para filtrar</div>${legend([['var(--series-1)', 'Na meta (≥ ' + fmtPct(SLA_TARGET, 0) + ')'], ['var(--serious)', 'Abaixo da meta']])}<div id="c-chotd"></div></div>
+  </div>
+  <div class="grid g3 mt">
+    <div class="card"><h3>Pedidos por dia de emissão × canal</h3><div class="desc">Maiores canais da base · demais agrupados</div>
+      ${legend([...colorOf].map(([k, c]) => [c, esc(k)]).concat([['var(--neutral-fill)', OTHERS]]))}<div class="chart-box" id="c-chday"></div></div>
+    <div class="card"><h3>Leitura dos canais</h3><div class="desc">Principais sinais do recorte selecionado</div><div class="insights" id="ch-ins"></div></div>
+  </div>
+  <div class="card mt"><div class="card-head"><div><h3>Desempenho por canal</h3><div class="desc">Clique em uma linha para filtrar todo o painel pelo canal${pend.length ? ` · <b>${fmtInt(pend.length)}</b> remessas da ZSD377 emitidas no período ainda não constam na extração do WMS (posição de ${dt(state.now)})` : ''}</div></div>
+    <div class="tools"><button class="btn" id="expCh">Exportar CSV</button></div></div><div id="t-ch"></div></div>
+  <div class="card mt"><h3>Por escritório de vendas</h3><div class="desc">Esc. Vendas da ZSD377</div><div id="t-esc"></div></div>`;
+
+  hbarChart($('#c-share'), rows.map((r) => ({
+    label: esc(r.name), raw: r.name, value: r.share, display: `${fmtPct(r.share)} · ${fmtInt(r.pedidos)}`,
+    color: r.name === 'Não identificado' ? 'var(--neutral-fill)' : 'var(--series-1)',
+    tooltip: tt(esc(r.name), [['', 'Escritório', esc(r.esc)], ['', 'Pedidos', fmtInt(r.pedidos)], ['', '% dos pedidos', fmtPct(r.share)], ['', 'Faturamento', brl(r.gmv)], ['', 'Ticket médio', brl(r.ticket, false)]]),
+  })), { onClick: (d) => setFilterOnly('canal', d.raw) });
+  hbarChart($('#c-chotd'), rows.map((r) => ({
+    label: esc(r.name), raw: r.name, value: r.otd || 0, display: fmtPct(r.otd),
+    color: r.otd == null ? 'var(--grid)' : r.otd >= SLA_TARGET ? 'var(--series-1)' : 'var(--serious)',
+    tooltip: tt(esc(r.name), [['', 'SLA D+2', fmtPct(r.otd)], ['', 'Expedidos fora do prazo', fmtInt(r.late)], ['', 'Vencidos em aberto', fmtInt(r.overdue)], ['', 'Prazo médio', dn(r.dnAvg)]]),
+  })), { max: 1, onClick: (d) => setFilterOnly('canal', d.raw) });
+
+  const days = daysBetween(state.from, state.to);
+  const di = new Map(days.map((d, i) => [d, i]));
+  const keys = [...colorOf.keys(), OTHERS];
+  const vals = Object.fromEntries(keys.map((k) => [k, days.map(() => 0)]));
+  F.forEach((r) => { if (r.state === 'cancel' || r.state === 'noemi') return; const i = di.get(r.emiDay); if (i == null) return; vals[colorOf.has(r.canal) ? r.canal : OTHERS][i]++; });
+  columnChart($('#c-chday'), {
+    categories: days.map(d2), height: 280, stacked: true, xLabel: (i) => d2(days[i]),
+    series: keys.map((k) => ({ key: k, label: k, color: colorOf.get(k) || 'var(--neutral-fill)', values: vals[k] })),
+    tooltip: (i) => tt(`${WD[new Date(days[i]).getDay()]} ${d3(days[i])}`, keys.map((k) => [colorOf.get(k) || 'var(--neutral-fill)', esc(k), fmtInt(vals[k][i])]).concat([['', 'Total', fmtInt(keys.reduce((s, k) => s + vals[k][i], 0))]])),
+    onClick: (i) => { state.preset = 'custom'; state.from = state.to = days[i]; buildFilters(); saveFilters(); render(); },
+  });
+
+  const cols = [
+    { key: 'name', label: 'Canal', html: (r) => esc(r.name), csv: (r) => r.name },
+    { key: 'esc', label: 'Escritório' },
+    { key: 'pedidos', label: 'Pedidos', num: true, fmt: fmtInt, bar: true },
+    { key: 'share', label: '% part.', num: true, fmt: (v) => fmtPct(v) },
+    { key: 'gmv', label: 'Faturamento', num: true, fmt: (v) => brl(v), csv: (r) => Math.round(r.gmv * 100) / 100 },
+    { key: 'ticket', label: 'Ticket médio', num: true, fmt: (v) => brl(v, false), csv: (r) => (r.ticket == null ? '' : Math.round(r.ticket * 100) / 100) },
+    { key: 'otd', label: 'SLA D+2', num: true, html: (r) => `${fmtPct(r.otd)} ${otdDot(r.otd)}`, csv: (r) => r.otd },
+    { key: 'dnAvg', label: 'Prazo médio', num: true, fmt: dn },
+    { key: 'late', label: 'Exp. fora prazo', num: true, fmt: fmtInt },
+    { key: 'overdue', label: 'Vencidos abertos', num: true, fmt: fmtInt },
+    { key: 'cancelRate', label: '% cancel.', num: true, fmt: (v) => fmtPct(v) },
+  ];
+  table($('#t-ch'), 'channels', cols, rows, { sortKey: 'pedidos', footer: { ...T, esc: '', share: 1 }, onRow: (r) => setFilterOnly('canal', r.name) });
+  $('#expCh').onclick = () => exportCSV(`canais_${isoDay(state.now)}.csv`, cols, rows);
+  table($('#t-esc'), 'esc', [
+    { key: 'name', label: 'Escritório' }, { key: 'canais', label: 'Canais', num: true, fmt: fmtInt },
+    { key: 'pedidos', label: 'Pedidos', num: true, fmt: fmtInt, bar: true }, { key: 'gmv', label: 'Faturamento', num: true, fmt: (v) => brl(v) },
+    { key: 'ticket', label: 'Ticket médio', num: true, fmt: (v) => brl(v, false) }, { key: 'otd', label: 'SLA D+2', num: true, html: (r) => `${fmtPct(r.otd)} ${otdDot(r.otd)}` },
+    { key: 'overdue', label: 'Vencidos abertos', num: true, fmt: fmtInt },
+  ], escRows, { sortKey: 'pedidos' });
+  $('#ch-ins').innerHTML = channelInsights(named, T, top2Share);
+}
+
+function channelInsights(rows, T, top2Share) {
+  const out = [];
+  const add = (type, html) => out.push(`<div class="insight"><span class="ico ${type}">${type === 'good' ? '✓' : type === 'bad' ? '!' : 'i'}</span><div>${html}</div></div>`);
+  if (rows.length >= 2) add('info', `<b>${esc(rows[0].name)}</b> e <b>${esc(rows[1].name)}</b> somam ${fmtPct(top2Share)} dos pedidos e ${fmtPct((rows[0].gmv + rows[1].gmv) / (T.gmv || 1))} do faturamento.`);
+  const big = rows.filter((r) => r.pedidos >= 50 && r.otd != null);
+  if (big.length >= 2) {
+    const best = [...big].sort((a, b) => b.otd - a.otd)[0], worst = [...big].sort((a, b) => a.otd - b.otd)[0];
+    add(best.otd >= SLA_TARGET ? 'good' : 'info', `Melhor SLA D+2 (≥50 pedidos): <b>${esc(best.name)}</b> com ${fmtPct(best.otd)}.`);
+    if (worst !== best && worst.otd < SLA_TARGET) add('bad', `Pior SLA D+2 (≥50 pedidos): <b>${esc(worst.name)}</b> com ${fmtPct(worst.otd)} — ${fmtInt(worst.late + worst.overdue)} pedidos fora do prazo.`);
+  }
+  const od = rows.reduce((s, r) => s + r.overdue, 0);
+  const odTop = [...rows].sort((a, b) => b.overdue - a.overdue).slice(0, 2).filter((r) => r.overdue);
+  if (od && odTop.length) add('bad', `${odTop.map((r) => `<b>${esc(r.name)}</b>`).join(' e ')} concentram ${fmtPct(odTop.reduce((s, r) => s + r.overdue, 0) / od)} dos ${fmtInt(od)} pedidos vencidos sem expedição.`);
+  const tk = rows.filter((r) => r.pedidos >= 20 && r.ticket != null).sort((a, b) => b.ticket - a.ticket)[0];
+  if (tk) add('info', `Maior ticket médio (≥20 pedidos): <b>${esc(tk.name)}</b> com ${brl(tk.ticket, false)}, contra ${brl(T.ticket, false)} na média.`);
+  const cx = rows.filter((r) => r.pedidos >= 20 && r.cancelRate != null).sort((a, b) => b.cancelRate - a.cancelRate)[0];
+  if (cx && cx.cancelRate > 0) add('info', `Maior taxa de cancelamento (≥20 pedidos): <b>${esc(cx.name)}</b> com ${fmtPct(cx.cancelRate)}.`);
   return out.join('') || '<div class="note">Sem dados suficientes no recorte.</div>';
 }
 
@@ -776,7 +975,7 @@ function renderBacklog(root, F) {
   </div>
   <div class="card mt"><div class="card-head"><div><h3>Lista de pedidos</h3><div class="desc">Lista acionável para a operação — exporte para tratar com as transportadoras</div></div>
     <div class="table-tools"><div class="seg" id="bMode"><button data-v="overdue">Atrasados em aberto</button><button data-v="open">Em aberto no prazo</button><button data-v="late">Expedidos fora do prazo</button></div>
-    <input class="search" id="bSearch" placeholder="Buscar pedido, NF, transportadora…" value="${esc(state.backlogSearch)}"><button class="btn primary" id="bExport">Exportar CSV</button></div></div>
+    <input class="search" id="bSearch" placeholder="Buscar pedido, NF, canal, transportadora…" value="${esc(state.backlogSearch)}"><button class="btn primary" id="bExport">Exportar CSV</button></div></div>
     <div id="t-orders" class="mt"></div></div>`;
   columnChart($('#c-age'), {
     categories: ages, height: 250, stacked: true,
@@ -792,7 +991,7 @@ function renderBacklog(root, F) {
     b.onclick = () => { state.backlogMode = b.dataset.v; render(); };
   });
   const cols = [
-    { key: 'pedido', label: 'Pedido' }, { key: 'nf', label: 'NF' }, { key: 'op', label: 'Operação' },
+    { key: 'pedido', label: 'Pedido' }, { key: 'nf', label: 'NF' }, ...(state.sap ? [{ key: 'canal', label: 'Canal' }] : []), { key: 'op', label: 'Operação' },
     { key: 'transp', label: 'Transportadora', fmt: (v) => esc(shortCarrier(v)), csv: (r) => r.transp }, { key: 'status', label: 'Status WMS' },
     { key: 'etapa', label: 'Etapa' }, { key: 'emiDay', label: 'Emitido em', num: true, fmt: d3, csv: (r) => d3(r.emiDay) },
     { key: 'dueDay', label: 'Prazo D+2', num: true, fmt: d3, csv: (r) => d3(r.dueDay) },
@@ -805,7 +1004,7 @@ function renderBacklog(root, F) {
     return F.filter((r) => r.state === state.backlogMode).map((r) => ({
       ...r, etapa: pipelineStage(r),
       atraso: Math.max(0, Math.floor(((r.exp ?? state.now) - r.deadline) / DAY) + ((r.exp ?? state.now) > r.deadline ? 1 : 0)),
-    })).filter((r) => !q || `${r.pedido} ${r.nf} ${r.transp} ${r.op} ${r.status}`.toUpperCase().includes(q));
+    })).filter((r) => !q || `${r.pedido} ${r.nf} ${r.canal} ${r.transp} ${r.op} ${r.status}`.toUpperCase().includes(q));
   };
   const draw = () => table($('#t-orders'), 'orders', cols, listRows(), { sortKey: 'atraso', limit: 500 });
   draw();
@@ -820,38 +1019,47 @@ function renderData(root) {
   const noEmi = A.filter((r) => r.emiDay == null).length;
   const total = state.source?.totalRows;
   const ops = state.options.op;
+  const sapR = sapRecords(state.sap);
+  const sapRem = sapR.filter((r) => r.rem);
+  const sapHit = sapRem.filter((r) => state.wmsKeys.has(r.rem)).length;
+  const viaSap = A.filter((r) => r.viaSap).length;
+  const src = state.source;
   root.innerHTML = `
   <div class="grid g-kpi">
     ${kpi('d1', 'Linhas na extração', total ? fmtInt(total) : '–', esc(state.source?.file || ''), 'Total de linhas do arquivo exportado do WMS, antes do tratamento.')}
-    ${kpi('d2', 'Pedidos marketplace', fmtInt(A.length), total ? fmtPct(A.length / total) + ' da extração' : '', 'Linhas com Canal de Venda = MARKETPLACE — o único escopo deste painel.')}
-    ${kpi('d3', 'Descartados na carga', total ? fmtInt(total - A.length) : '–', 'demais canais / canal não informado', 'Linhas de outros canais são removidas antes de salvar a base.')}
+    ${kpi('d2', 'Pedidos marketplace', fmtInt(A.length), state.sap ? `${fmtInt(viaSap)} identificados pela ZSD377` : 'Canal de Venda = MARKETPLACE no WMS', 'Remessas da ZSD377 (Marketplace 1/2/3, centros B123/B125) encontradas no WMS, mais pedidos com Canal de Venda = MARKETPLACE no WMS.')}
+    ${kpi('d3', 'Remessas ZSD377 no WMS', state.sap ? fmtPct(sapRem.length ? sapHit / sapRem.length : null) : '–', state.sap ? `${fmtInt(sapHit)} de ${fmtInt(sapRem.length)} remessas` : 'ZSD377 não carregada', 'Cobertura do cruzamento: remessas da ZSD377 tratada que existem na extração do WMS. As que faltam costumam ter sido emitidas depois da extração do WMS.')}
     ${kpi('d4', 'Emissões entre', emis.length ? d2(Math.min(...emis)) + ' e ' + d2(Math.max(...emis)) : '–', 'campo Emitido em', '')}
     ${kpi('d5', 'Sem data de emissão', fmtInt(noEmi), fmtPct(A.length ? noEmi / A.length : null) + ' — fora dos indicadores', '')}
   </div>
   <div class="grid g2">
     <div class="card"><h3>Pedidos marketplace por operação</h3><div class="desc">Base completa, sem filtros</div><div id="c-opall"></div></div>
-    <div class="card"><h3>Atualizar a base</h3><div class="desc">Exporte do Senior WMS o mesmo relatório (CSV) e carregue aqui</div>
-      <div class="drop" id="drop2">${ICON_SHEET}<p><b>Arraste o CSV aqui</b> ou clique para selecionar</p><p class="note">Processamento 100% local. Na carga, a base é tratada: ficam apenas pedidos <b>MARKETPLACE</b> e o campo Destinatário (dado pessoal) é descartado.</p></div></div>
+    <div class="card"><h3>Atualizar as bases</h3><div class="desc">Extração do Senior WMS (CSV) e transação SAP ZSD377 (.xlsx ou CSV) — de preferência extraídas no mesmo momento</div>
+      <div class="drop" id="drop2">${ICON_SHEET}<p><b>Arraste os arquivos aqui</b> ou clique para selecionar</p><p class="note">Processamento 100% local. Pode enviar os dois juntos ou um de cada vez; o tipo é reconhecido pelo cabeçalho. Dados pessoais (Destinatário, nome, CPF/CNPJ e endereço do cliente) são descartados.</p></div></div>
   </div>
   <div class="card mt"><div class="card-head"><div><h3>Publicação para o time</h3><div class="desc">Quem abre o painel vê sempre a última base publicada</div></div>
     ${getToken() || state.source.unpublished ? '<div class="tools"><button class="btn primary" id="dPub">Publicar base atual</button></div>' : ''}</div>
     <dl class="def">
       <dt>Situação</dt><dd>${state.source.unpublished ? '<b>Base só neste navegador</b> — ainda não publicada' : state.source.publishedAt ? 'Publicada para o time' : 'Base local de desenvolvimento'}</dd>
       <dt>Extraída do WMS</dt><dd>${dt(state.source.extractedAt)} (${ago(state.source.extractedAt)})</dd>
+      <dt>ZSD377 (SAP)</dt><dd>${src.sapFile ? `${esc(src.sapFile)} · ${fmtInt(sapR.length)} linhas marketplace de ${fmtInt(src.sapTotalRows)} · arquivo de ${dt(src.sapExtractedAt)}` : 'Não carregada — sem ela os canais de venda não aparecem'}</dd>
       <dt>Publicada</dt><dd>${state.source.publishedAt ? dt(state.source.publishedAt) + (state.source.publishedBy ? ' por ' + esc(state.source.publishedBy) : '') : '–'}</dd>
       <dt>Selo de atualização</dt><dd>🟢 até ${FRESH.greenH} h · 🟡 até ${FRESH.yellowH} h · 🔴 acima disso, contado a partir da extração (número no nome <code>Exportacao_&lt;número&gt;.csv</code> ou, sem ele, a última data da base).</dd>
     </dl></div>
   <div class="card mt"><h3>Tratamento da base</h3><div class="desc">O que acontece com a extração ao ser carregada</div>
     <ol class="steps">
-      <li><b>Leitura</b> do CSV exportado do Senior WMS (UTF-8 ou Windows-1252, separador vírgula ou ponto e vírgula).</li>
-      <li><b>Escopo marketplace:</b> mantém só as linhas com <code>Canal de Venda = MARKETPLACE</code>; os demais canais e linhas sem canal são descartados.</li>
-      <li><b>Privacidade:</b> remove a coluna Destinatário.</li>
+      <li><b>Leitura</b> do CSV exportado do Senior WMS (UTF-8 ou Windows-1252, separador vírgula ou ponto e vírgula) e da ZSD377 (.xlsx ou CSV).</li>
+      <li><b>Tratamento da ZSD377:</b> mantém só <code>Esc. Vendas</code> B152, B154 e B155 (Marketplace 1, 2 e 3) e <code>Centro</code> B123 e B125, e só as colunas Remessa, Equipe Vendas, Esc. Vendas, Centro, valor, Status SAP e datas.</li>
+      <li><b>Cruzamento:</b> a <code>Remessa</code> do SAP é comparada com o <code>Pedido de Venda</code> do WMS. Pedido encontrado = marketplace, com o canal da <code>Equipe Vendas</code>. Pedidos com <code>Canal de Venda = MARKETPLACE</code> no WMS que não estão na ZSD377 aparecem como "Não identificado".</li>
+      <li><b>Privacidade:</b> descarta o Destinatário do WMS e nome, CPF/CNPJ, cidade e CEP do cliente da ZSD377.</li>
       <li><b>Normalização:</b> converte datas, quantidades, operação (ex.: B124_B110) e calcula prazo D+2, D+n e situação do SLA de cada pedido.</li>
       <li><b>Armazenamento local:</b> a base tratada fica salva neste navegador até a próxima carga.</li>
     </ol></div>
   <div class="card mt"><h3>Definições dos indicadores</h3><div class="desc">Regras aplicadas em todo o painel</div>
     <dl class="def">
-      <dt>Escopo</dt><dd>Somente pedidos com <b>Canal de Venda = MARKETPLACE</b>.</dd>
+      <dt>Escopo</dt><dd>Pedidos do WMS cuja remessa está na ZSD377 tratada (Marketplace 1, 2 e 3 · centros B123 e B125), mais os marcados como <b>Canal de Venda = MARKETPLACE</b> no WMS.</dd>
+      <dt>Canal de venda</dt><dd>Coluna <b>Equipe Vendas</b> da ZSD377 (ex.: BMH-Mercado Livre → Mercado Livre).</dd>
+      <dt>Faturamento (GMV)</dt><dd>Soma de <b>Val.total incl.imp.</b> da ZSD377 dos pedidos não cancelados; ticket médio = faturamento ÷ pedidos.</dd>
       <dt>Data de referência</dt><dd>Todos os filtros de período usam <b>Emitido em</b>. Pedidos sem essa data ficam fora dos indicadores.</dd>
       <dt>Prazo (SLA D+2)</dt><dd>Fim do dia D+2 a partir da emissão (ex.: emitido seg → expedir até 23:59 de qua). Em <b>dias úteis</b>, sábados e domingos não contam (feriados não considerados).</dd>
       <dt>SLA D+2 (OTD)</dt><dd>Expedidos no prazo ÷ (expedidos + pedidos em aberto com prazo vencido). Pedidos em aberto ainda no prazo não entram no cálculo. Meta: ${fmtPct(SLA_TARGET, 0)}.</dd>
@@ -872,7 +1080,7 @@ function bindDrop(zone) {
   zone.addEventListener('click', () => $('#fileInput').click());
   zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
   zone.addEventListener('dragleave', () => zone.classList.remove('over'));
-  zone.addEventListener('drop', (e) => { e.preventDefault(); zone.classList.remove('over'); if (e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]); });
+  zone.addEventListener('drop', (e) => { e.preventDefault(); zone.classList.remove('over'); if (e.dataTransfer.files.length) handleFiles(e.dataTransfer.files); });
 }
 
 $('#nav').addEventListener('click', (e) => {
@@ -901,7 +1109,7 @@ $('#fRule').addEventListener('click', (e) => {
   buildFilters(); render();
 });
 $('#fReset').addEventListener('click', () => {
-  state.sel = { op: null, transp: null };
+  state.sel = { canal: null, op: null, transp: null };
   state.preset = 'all'; applyPreset('all');
   buildFilters(); saveFilters(); render();
 });
@@ -921,7 +1129,7 @@ $('#btnUpload').addEventListener('click', () => $('#fileInput').click());
 $('#pubGo').addEventListener('click', doPublish);
 $('#pubLater').addEventListener('click', () => $('#pubDialog').close());
 $('#pubForget').addEventListener('click', () => { clearToken(); $('#pubTokenBox').hidden = false; $('#pubTokenOk').hidden = true; toast('Token removido deste computador.'); });
-$('#fileInput').addEventListener('change', (e) => { if (e.target.files[0]) handleFile(e.target.files[0]); e.target.value = ''; });
+$('#fileInput').addEventListener('change', (e) => { handleFiles(e.target.files); e.target.value = ''; });
 $('#btnTheme').addEventListener('click', () => {
   const cur = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
   document.documentElement.dataset.theme = cur;

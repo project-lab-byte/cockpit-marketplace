@@ -6,7 +6,8 @@
 
 Painel web para diretoria e gerência acompanharem os pedidos de **marketplace** a partir da extração do **Senior WMS**.
 
-- **Escopo:** somente pedidos com `Canal de Venda = MARKETPLACE`. A base é tratada na carga: os demais canais são descartados antes de salvar.
+- **Escopo:** pedidos marketplace identificados pelo cruzamento do WMS com a transação SAP **ZSD377** pela Remessa (`Esc. Vendas` B152/B154/B155 = Marketplace 1, 2 e 3 · `Centro` B123/B125). Pedidos com `Canal de Venda = MARKETPLACE` no WMS também entram.
+- **Canal de venda:** coluna `Equipe Vendas` da ZSD377 (Mercado Livre, Magazine Luiza, Shopee, Amazon…).
 
 - **Data de referência:** `Emitido em` (data de emissão do pedido de e-commerce) — todos os filtros de período usam esse campo.
 - **SLA:** 48h / **D+2** — o pedido deve ser expedido até o fim do dia D+2 contado da emissão (dias corridos, com opção de dias úteis).
@@ -23,6 +24,7 @@ Tela de login com **e-mail corporativo @mideacarrier.com** (pode digitar só `no
 | Tela | O que responde |
 |---|---|
 | **Visão geral** | KPIs (emitidos, SLA D+2, expedidos, backlog, prazo médio D+n, cancelamento, corte), pedidos por dia × situação do SLA, SLA diário vs meta, distribuição D+n, ranking de transportadoras, onde está o backlog e uma **leitura automática** com os principais sinais. |
+| **Canais de venda** | Pedidos, faturamento (GMV), ticket médio, SLA D+2 e concentração por canal; participação e SLA por canal, pedidos por dia × canal, tabela por canal e por escritório (Marketplace 1/2/3). Exporta CSV. |
 | **SLA D+2** | SLA por dia da semana da emissão, distribuição D+n, evolução semanal, SLA por operação (classificação). |
 | **Expedição & Capacidade** | Semana navegável com emitidos × vencimentos D+2 × expedidos × capacidade (ocupação), expedições diárias vs capacidade, mapas de calor de entrada e saída por dia/hora. Capacidade editável. |
 | **Transportadoras** | Ranking completo (volume, participação, SLA, prazo médio, lead time, atrasos) e composição do SLA por transportadora. Exporta CSV. |
@@ -30,7 +32,7 @@ Tela de login com **e-mail corporativo @mideacarrier.com** (pode digitar só `no
 | **Backlog & Atrasos** | Em aberto, atrasados, vencem hoje/amanhã, aging, gargalo por etapa e transportadora, **lista acionável de pedidos** com busca e exportação. |
 | **Base & Metodologia** | Tratamento da base (linhas lidas × mantidas), upload de nova extração e definição de cada indicador. |
 
-**Filtros globais:** período (Emitido em) com atalhos, operação (classificação), transportadora e regra do SLA (dias corridos/úteis). Clique em barras/linhas para filtrar.
+**Filtros globais:** período (Emitido em) com atalhos, canal de venda, operação (classificação), transportadora e regra do SLA (dias corridos/úteis). Clique em barras/linhas para filtrar.
 
 ## Regras de negócio
 
@@ -41,11 +43,12 @@ Tela de login com **e-mail corporativo @mideacarrier.com** (pode digitar só `no
 | Prazo médio | média de D+n (dias entre emissão e expedição) |
 | Lead time | `Cadastrada em` → `Expedido em`, mediana (P50) e P90 |
 | Backlog atrasado | não expedido, não cancelado e com prazo vencido na data/hora da extração |
-| Escopo | apenas `Canal de Venda = MARKETPLACE` |
+| Escopo | remessa na ZSD377 tratada (Marketplace 1/2/3, centros B123/B125) ou `Canal de Venda = MARKETPLACE` no WMS |
+| Faturamento | `Val.total incl.imp.` da ZSD377, pedidos não cancelados |
 
 ## Atualizar a base para o time
 
-1. Clique no ícone de planilha (menu lateral) e escolha o CSV exportado do Senior WMS. O painel trata a base (só MARKETPLACE, sem Destinatário) e mostra na hora, **só para você**.
+1. Clique no ícone de planilha (menu lateral) e escolha o CSV exportado do Senior WMS **e** a ZSD377 do SAP (.xlsx ou .csv) — juntos ou um de cada vez, de preferência extraídos no mesmo momento. O painel cruza as bases, descarta dados pessoais (Destinatário; nome, CPF/CNPJ e endereço do cliente) e mostra na hora, **só para você**.
 2. Na janela que abre, clique em **Publicar para o time**. A base tratada é gravada em `data/publicado/marketplace.json` e o GitHub Pages republica o site em cerca de 1 minuto. Cada publicação substitui a anterior.
 3. Quem estiver com o painel aberto recebe o aviso **"Nova base disponível · Atualizar agora"**. Quem abrir depois já vê a base nova.
 
@@ -68,8 +71,8 @@ Quem só consulta o painel não precisa de token.
 Requer apenas **Node.js 18+** (sem `npm install`).
 
 ```bash
-# 1. coloque a extração do WMS em data/raw/  (ex.: data/raw/Cockpit Marketplace.csv)
-npm run build:data     # gera data/dataset.json (só MARKETPLACE, sem o campo Destinatário)
+# 1. coloque a extração do WMS e a ZSD377 em data/raw/ (arquivos ignorados pelo git)
+npm run build:data     # gera data/dataset.json (só marketplace, sem dados pessoais)
 npm start              # http://localhost:5173
 npm test               # testes das regras de SLA
 ```
@@ -88,6 +91,8 @@ Ordem de carga ao abrir o painel: base publicada (`data/publicado/marketplace.js
 index.html          layout e navegação
 css/styles.css      tema claro/escuro
 js/parser.js        leitura do CSV e normalização (navegador + Node)
+js/sap.js           tratamento da ZSD377 e cruzamento pela Remessa
+js/xlsx.js          leitor de .xlsx sem dependências
 js/metrics.js       regras de SLA D+2 e agregações
 js/charts.js        gráficos SVG (sem dependências)
 js/app.js           estado, filtros e telas

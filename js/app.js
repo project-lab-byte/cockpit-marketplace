@@ -1,6 +1,7 @@
 import { parseCSV, normalize, anonymizeMatrix, onlyMarketplace, MARKETPLACE, dayStart, DAY } from './parser.js';
 import { applySla, refNow, summarize, groupBy, median, quantile, mean, stageTimes, pipelineStage, PIPELINE_ORDER, SLA_TARGET, addDays } from './metrics.js';
 import { fetchPublished, publish, checkToken, getToken, saveToken, clearToken, extractionTime, freshness, ago, FRESH } from './publish.js';
+import { requireLogin, logout, displayName } from './auth.js';
 import { columnChart, lineChart, hbarChart, heatmap, sparkline, fmtInt, fmtPct, fmtNum, fmtHours, showTip, hideTip } from './charts.js';
 
 // ---------------------------------------------------------------- estado
@@ -934,4 +935,11 @@ bindDrop($('#drop'));
 const h = location.hash.slice(1);
 if (VIEWS[h]) state.view = h;
 window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (VIEWS[v] && v !== state.view) { state.view = v; render(); } });
-loadInitial();
+$('#btnLogout').addEventListener('click', logout);
+requireLogin((sess) => {
+  const name = displayName(sess.email);
+  const ini = name.split(' ').map((p) => p[0]).slice(0, 2).join('');
+  $('#sideUser').innerHTML = `<span class="avatar" title="${esc(sess.email)}">${esc(ini)}</span><span class="who"><b>${esc(name)}</b><span>${esc(sess.email)}</span></span>`;
+  if (!localStorage.getItem('cm-pub-name')) localStorage.setItem('cm-pub-name', name);
+  loadInitial();
+});

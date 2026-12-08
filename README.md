@@ -12,6 +12,12 @@ Painel web para diretoria e gerência acompanharem os pedidos de **marketplace**
 - **SLA:** 48h / **D+2** — o pedido deve ser expedido até o fim do dia D+2 contado da emissão (dias corridos, com opção de dias úteis).
 - **100% estático e local:** HTML + JavaScript puro, sem dependências e sem backend. A extração é lida no navegador; nada é enviado para servidores.
 
+## Acesso
+
+Tela de login com **e-mail corporativo @mideacarrier.com** (pode digitar só `nome.sobrenome`). No primeiro acesso em cada computador a pessoa cria a própria senha (mín. 8 caracteres, letras e números) e o navegador oferece salvá-la. A sessão dura 12 h, ou 7 dias com *Manter conectado*. *Esqueci a senha* redefine a senha naquele computador.
+
+> **Limite:** o site é estático (GitHub Pages, sem servidor). A senha fica como hash (PBKDF2) só no navegador de cada pessoa e o login funciona como **portão de acesso**, não como autenticação central: não há cadastro único de usuários, e a base publicada continua acessível por quem souber o endereço do arquivo. Para controle de acesso real é preciso um provedor de identidade (ex.: Microsoft Entra ID da empresa, Cloudflare Access ou Supabase Auth).
+
 ## Telas
 
 | Tela | O que responde |
@@ -86,6 +92,7 @@ js/metrics.js       regras de SLA D+2 e agregações
 js/charts.js        gráficos SVG (sem dependências)
 js/app.js           estado, filtros e telas
 js/publish.js       publicação no GitHub, selo de atualização e aviso de base nova
+js/auth.js          tela de login (domínio, senha local, sessão)
 scripts/            build da base e servidor local
 tests/              testes das regras de negócio
 ```

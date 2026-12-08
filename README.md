@@ -1,8 +1,12 @@
-# Cockpit Marketplace · E-commerce
+<img src="assets/logo.svg" width="56" alt="Cockpit Marketplace">
+
+# Cockpit Marketplace
 
 **🔗 Acesse:** https://project-lab-byte.github.io/cockpit-marketplace/
 
-Painel web para diretoria e gerência acompanharem os pedidos de **e-commerce / marketplace** a partir da extração do **Senior WMS**.
+Painel web para diretoria e gerência acompanharem os pedidos de **marketplace** a partir da extração do **Senior WMS**.
+
+- **Escopo:** somente pedidos com `Canal de Venda = MARKETPLACE`. A base é tratada na carga: os demais canais são descartados antes de salvar.
 
 - **Data de referência:** `Emitido em` (data de emissão do pedido de e-commerce) — todos os filtros de período usam esse campo.
 - **SLA:** 48h / **D+2** — o pedido deve ser expedido até o fim do dia D+2 contado da emissão (dias corridos, com opção de dias úteis).
@@ -13,14 +17,14 @@ Painel web para diretoria e gerência acompanharem os pedidos de **e-commerce / 
 | Tela | O que responde |
 |---|---|
 | **Visão geral** | KPIs (emitidos, SLA D+2, expedidos, backlog, prazo médio D+n, cancelamento, corte), pedidos por dia × situação do SLA, SLA diário vs meta, distribuição D+n, ranking de transportadoras, onde está o backlog e uma **leitura automática** com os principais sinais. |
-| **SLA D+2** | SLA por dia da semana da emissão, distribuição D+n, evolução semanal, SLA por operação (classificação) e por canal de venda. |
+| **SLA D+2** | SLA por dia da semana da emissão, distribuição D+n, evolução semanal, SLA por operação (classificação). |
 | **Expedição & Capacidade** | Semana navegável com emitidos × vencimentos D+2 × expedidos × capacidade (ocupação), expedições diárias vs capacidade, mapas de calor de entrada e saída por dia/hora. Capacidade editável. |
 | **Transportadoras** | Ranking completo (volume, participação, SLA, prazo médio, lead time, atrasos) e composição do SLA por transportadora. Exporta CSV. |
-| **Operação & Etapas** | Tempo mediano/P90 por etapa do fluxo WMS (Cadastro → Onda → Separação → Conferência → Faturamento → Expedição), status no WMS, visão por operação, segmento e perfil de pedidos. |
+| **Operação & Etapas** | Tempo mediano/P90 por etapa do fluxo WMS (Cadastro → Onda → Separação → Conferência → Faturamento → Expedição), status no WMS, visão por operação e perfil de pedidos (unidades e SKUs). |
 | **Backlog & Atrasos** | Em aberto, atrasados, vencem hoje/amanhã, aging, gargalo por etapa e transportadora, **lista acionável de pedidos** com busca e exportação. |
-| **Base & Metodologia** | Qualidade da base, cobertura do campo Canal de Venda, upload de nova extração e definição de cada indicador. |
+| **Base & Metodologia** | Tratamento da base (linhas lidas × mantidas), upload de nova extração e definição de cada indicador. |
 
-**Filtros globais:** período (Emitido em) com atalhos, segmento, canal de venda, operação (classificação), transportadora e regra do SLA (dias corridos/úteis). Clique em barras/linhas para filtrar.
+**Filtros globais:** período (Emitido em) com atalhos, operação (classificação), transportadora e regra do SLA (dias corridos/úteis). Clique em barras/linhas para filtrar.
 
 ## Regras de negócio
 
@@ -31,8 +35,7 @@ Painel web para diretoria e gerência acompanharem os pedidos de **e-commerce / 
 | Prazo médio | média de D+n (dias entre emissão e expedição) |
 | Lead time | `Cadastrada em` → `Expedido em`, mediana (P50) e P90 |
 | Backlog atrasado | não expedido, não cancelado e com prazo vencido na data/hora da extração |
-| Segmento | B110 (MIDEA) e B149 (Emb. alt. livre) = E-commerce · B412/B413 = Garantia · B114/B130 = Peças & Lojas · B416 = Blue Service · B137 = Avaria/Rejeito |
-| Canal de venda | coluna `Canal de Venda`; vazio = NÃO INFORMADO |
+| Escopo | apenas `Canal de Venda = MARKETPLACE` |
 
 ## Como usar
 
@@ -40,7 +43,7 @@ Requer apenas **Node.js 18+** (sem `npm install`).
 
 ```bash
 # 1. coloque a extração do WMS em data/raw/  (ex.: data/raw/Cockpit Marketplace.csv)
-npm run build:data     # gera data/dataset.json (sem o campo Destinatário)
+npm run build:data     # gera data/dataset.json (só MARKETPLACE, sem o campo Destinatário)
 npm start              # http://localhost:5173
 npm test               # testes das regras de SLA
 ```

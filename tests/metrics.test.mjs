@@ -53,3 +53,13 @@ test('segmentos e anonimização de campos', () => {
   assert.equal(r.dest, undefined);
   assert.equal(r.op, 'B124_B110');
 });
+
+test('carga mantém somente Canal de Venda = MARKETPLACE', async () => {
+  const { onlyMarketplace } = await import('../js/parser.js');
+  const csv = [H, row(1, 'EXPEDIDO', '01/12/2026', '02/12/2026 10:00:00'), row(2, 'IMPORTADO', '01/12/2026')].join('\n')
+    .replace('\n1,1,B124_B110 - MIDEA,,', '\n1,1,B124_B110 - MIDEA,marketplace,');
+  const out = onlyMarketplace(parseCSV(csv));
+  assert.equal(out.total, 2);
+  assert.equal(out.kept, 1);
+  assert.equal(normalize(out.matrix)[0].pedido, '1');
+});

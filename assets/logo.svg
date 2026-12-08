@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Cockpit Marketplace">
+  <defs>
+    <linearGradient id="cm-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2f8cf0"/>
+      <stop offset="1" stop-color="#0a3f86"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#cm-bg)"/>
+  <!-- alça da sacola -->
+  <path d="M24 22v-4a8 8 0 0 1 16 0v4" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+  <!-- corpo da sacola -->
+  <path d="M15.5 22h33l-2.6 26.2A4 4 0 0 1 41.9 52H22.1a4 4 0 0 1-4-3.8z" fill="#fff"/>
+  <!-- velocímetro (cockpit) -->
+  <path d="M23 45a9 9 0 0 1 18 0" fill="none" stroke="#cfe3fb" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M23 45a9 9 0 0 1 13.5-7.8" fill="none" stroke="#18b47b" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M32 45l6.2-7.6" stroke="#0a3f86" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="32" cy="45" r="3" fill="#0a3f86"/>
+</svg>

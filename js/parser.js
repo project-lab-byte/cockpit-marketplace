@@ -119,3 +119,16 @@ export function anonymizeMatrix(matrix) {
   if (idx < 0) return matrix;
   return matrix.map((r) => r.filter((_, j) => j !== idx));
 }
+
+export const MARKETPLACE = 'MARKETPLACE';
+
+/**
+ * Escopo do painel: somente pedidos com "Canal de Venda" = MARKETPLACE.
+ * Aplicado na carga (antes de salvar), então os demais canais nunca chegam ao painel.
+ */
+export function onlyMarketplace(matrix) {
+  const idx = matrix[0].findIndex((h) => COLS[norm(h)] === 'canal');
+  if (idx < 0) throw new Error('A extração não tem a coluna "Canal de Venda".');
+  const body = matrix.slice(1).filter((r) => (r[idx] || '').trim().toUpperCase() === MARKETPLACE);
+  return { matrix: [matrix[0], ...body], total: matrix.length - 1, kept: body.length };
+}

@@ -1,4 +1,4 @@
-import { parseCSV, normalize, anonymizeMatrix, dayStart, DAY } from './parser.js';
+import { parseCSV, normalize, anonymizeMatrix, onlyMarketplace, MARKETPLACE, dayStart, DAY } from './parser.js';
 import { applySla, refNow, summarize, groupBy, median, quantile, mean, stageTimes, pipelineStage, PIPELINE_ORDER, SLA_TARGET, addDays } from './metrics.js';
 import { columnChart, lineChart, hbarChart, heatmap, sparkline, fmtInt, fmtPct, fmtNum, fmtHours, showTip, hideTip } from './charts.js';
 
@@ -11,8 +11,8 @@ const state = {
   all: [], now: 0, source: null,
   view: 'overview',
   rule: LS('rule') || 'corridos',
-  preset: '30', from: null, to: null,
-  sel: { seg: null, canal: null, op: null, transp: null }, // Set ou null (= todos)
+  preset: 'all', from: null, to: null,
+  sel: { op: null, transp: null }, // Set ou null (= todos)
   options: {},
   cap: LS('cap') || { wd: 1500, sat: 700, sun: 0 },
   weekStart: null,
@@ -26,13 +26,13 @@ const COLORS = {
 const STATE_LABEL = { ok: 'Expedido no prazo', late: 'Expedido fora do prazo', open: 'Em aberto no prazo', overdue: 'Em aberto atrasado' };
 const WD = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 const VIEWS = {
-  overview: ['Visão geral', 'Indicadores de pedidos · data de referência: <b>Emitido em</b> · SLA D+2 (48h)'],
+  overview: ['Visão geral', 'Pedidos marketplace · data de referência: <b>Emitido em</b> · SLA D+2 (48h)'],
   sla: ['SLA D+2', 'Cumprimento do prazo de expedição de 2 dias a partir da emissão'],
   capacity: ['Expedição & Capacidade', 'Volume expedido por dia frente à capacidade da operação e à demanda que vence em D+2'],
   carriers: ['Transportadoras', 'Desempenho e carteira por transportadora'],
-  ops: ['Operação & Etapas', 'Tempos de cada etapa do WMS, operações (classificação), canais e perfil de pedidos'],
+  ops: ['Operação & Etapas', 'Tempos de cada etapa do WMS, operações (classificação) e perfil de pedidos'],
   backlog: ['Backlog & Atrasos', 'Pedidos em aberto, aging e lista acionável de atrasos'],
-  data: ['Base & Metodologia', 'Qualidade da base, cobertura dos campos e definições dos indicadores'],
+  data: ['Base & Metodologia', 'Tratamento da base, qualidade dos dados e definições dos indicadores'],
 };
 
 const d2 = (t) => new Date(t).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
@@ -58,6 +58,7 @@ function otdBadge(v) {
   const txt = v >= SLA_TARGET ? 'Na meta' : v >= SLA_TARGET - 0.05 ? 'Atenção' : 'Abaixo da meta';
   return `<span class="badge ${cls}">${txt}</span>`;
 }
+const ICON_SHEET = '<svg class="ico-sheet" viewBox="0 0 32 32" aria-hidden="true"><path d="M8 3h11l7 7v17a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" fill="#1d7a46"/><path d="M19 3v5a2 2 0 0 0 2 2h5z" fill="#5fbf86"/><path d="M11.5 15l3.2 4.5-3.4 4.5h2.6l2.1-3 2.1 3h2.6l-3.4-4.5 3.2-4.5h-2.6l-1.9 2.8-1.9-2.8z" fill="#fff"/></svg>';
 const legend = (items) => `<div class="legend">${items.map(([c, l, line]) => `<span><i class="${line ? 'line' : ''}" style="background:${c}"></i>${l}</span>`).join('')}</div>`;
 
 // ---------------------------------------------------------------- carga de dados
@@ -91,8 +92,10 @@ async function handleFile(file) {
     const buf = await file.arrayBuffer();
     let text;
     try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { text = new TextDecoder('windows-1252').decode(buf); }
-    const matrix = anonymizeMatrix(parseCSV(text));
-    const meta = { file: file.name, loadedAt: Date.now() };
+    const mk = onlyMarketplace(anonymizeMatrix(parseCSV(text)));
+    if (!mk.kept) throw new Error('nenhum pedido com Canal de Venda = MARKETPLACE foi encontrado nesta extração.');
+    const matrix = mk.matrix;
+    const meta = { file: file.name, loadedAt: Date.now(), totalRows: mk.total };
     ingest(matrix, meta);
     await idbSet('dataset', { matrix, meta }).catch((e) => console.warn(e));
   } catch (e) {
@@ -101,24 +104,23 @@ async function handleFile(file) {
 }
 
 function ingest(matrix, meta) {
-  state.all = normalize(matrix);
+  state.all = normalize(matrix).filter((r) => r.canal === MARKETPLACE); // escopo: somente marketplace
   state.now = refNow(state.all);
-  state.source = { ...meta, rows: state.all.length };
+  state.source = { ...meta, totalRows: meta?.totalRows ?? matrix.length - 1, rows: state.all.length };
+  if (!state.all.length) { showEmpty(); alert('Nenhum pedido com Canal de Venda = MARKETPLACE nesta base.'); return; }
   // opções dos filtros
   const count = (k) => { const m = new Map(); state.all.forEach((r) => m.set(r[k], (m.get(r[k]) || 0) + 1)); return [...m].sort((a, b) => b[1] - a[1]).map(([value, n]) => ({ value, n })); };
-  state.options = { seg: count('seg'), canal: count('canal'), op: count('op'), transp: count('transp') };
+  state.options = { op: count('op'), transp: count('transp') };
   const saved = LS('filters');
   const keep = (k, arr) => (arr ? new Set(arr.filter((v) => state.options[k].some((o) => o.value === v))) : null);
-  state.sel.seg = saved ? keep('seg', saved.seg) : new Set(['E-commerce']);
-  if (state.sel.seg && !state.sel.seg.size) state.sel.seg = null;
-  ['canal', 'op', 'transp'].forEach((k) => { state.sel[k] = saved ? keep(k, saved[k]) : null; if (state.sel[k] && !state.sel[k].size) state.sel[k] = null; });
-  state.preset = (saved && saved.preset) || '30';
+  ['op', 'transp'].forEach((k) => { state.sel[k] = saved ? keep(k, saved[k]) : null; if (state.sel[k] && !state.sel[k].size) state.sel[k] = null; });
+  state.preset = (saved && saved.preset) || 'all';
   if (state.preset === 'custom' && saved.from) { state.from = saved.from; state.to = saved.to; } else applyPreset(state.preset);
   state.weekStart = weekOf(state.now);
   applySla(state.all, state.rule, state.now);
   $('#empty').hidden = true;
   $('#filters').hidden = false;
-  $('#srcInfo').innerHTML = `<b>${esc(meta?.file || 'Base')}</b><br>${fmtInt(state.all.length)} linhas · dados até ${dt(state.now)}`;
+  $('#srcInfo').innerHTML = `<b>${esc(meta?.file || 'Base')}</b><br>${fmtInt(state.all.length)} pedidos marketplace · dados até ${dt(state.now)}`;
   $('#stamp').innerHTML = `Dados atualizados até<br><b>${dt(state.now)}</b>`;
   buildFilters();
   render();
@@ -146,7 +148,7 @@ function applyPreset(p) {
 
 function saveFilters() {
   const ser = (s) => (s ? [...s] : null);
-  LS('filters', { seg: ser(state.sel.seg) || [], canal: ser(state.sel.canal) || [], op: ser(state.sel.op) || [], transp: ser(state.sel.transp) || [], preset: state.preset, from: state.from, to: state.to });
+  LS('filters', { op: ser(state.sel.op) || [], transp: ser(state.sel.transp) || [], preset: state.preset, from: state.from, to: state.to });
 }
 
 function buildFilters() {
@@ -196,7 +198,7 @@ document.addEventListener('click', () => $$('.ms.open').forEach((m) => m.classLi
 
 function dimMatch(r) {
   const s = state.sel;
-  return (!s.seg || s.seg.has(r.seg)) && (!s.canal || s.canal.has(r.canal)) && (!s.op || s.op.has(r.op)) && (!s.transp || s.transp.has(r.transp));
+  return (!s.op || s.op.has(r.op)) && (!s.transp || s.transp.has(r.transp));
 }
 /** Pedidos do período (por Emitido em) + filtros de dimensão. */
 const filtered = () => state.all.filter((r) => r.emiDay != null && r.emiDay >= state.from && r.emiDay <= state.to && dimMatch(r));
@@ -283,13 +285,6 @@ function chipsHtml(F) {
   return `<div class="chips">${parts.map((p) => `<span class="chip">${p}</span>`).join('')}</div>`;
 }
 
-function canalAlert() {
-  const mk = state.all.filter((r) => r.canal !== 'NÃO INFORMADO');
-  const cov = mk.length / state.all.length;
-  if (cov > 0.6) return '';
-  const first = mk.length ? Math.min(...mk.map((r) => r.emiDay ?? r.cad)) : null;
-  return `<div class="alert"><span>⚠</span><div><b>Canal de venda com baixa cobertura:</b> apenas ${fmtInt(mk.length)} pedidos (${fmtPct(cov)}) têm o campo "Canal de Venda" preenchido${first ? `, a partir de ${d3(first)}` : ''}. Os demais aparecem como <b>NÃO INFORMADO</b>. Para comparar marketplaces, o preenchimento do campo no WMS/ERP precisa ser contínuo — os indicadores por <b>Operação</b> e <b>Segmento</b> cobrem toda a base.</div></div>`;
-}
 
 function dailyBuckets(F) {
   const days = daysBetween(state.from, state.to);
@@ -313,7 +308,7 @@ function renderOverview(root, F) {
   const S = summarize(F);
   const B = dailyBuckets(F);
   const carriers = [...groupBy(F, (r) => r.transp)].map(([k, rows]) => aggRow(k, rows)).filter((c) => c.pedidos > 0).sort((a, b) => b.pedidos - a.pedidos);
-  root.innerHTML = `${canalAlert()}${chipsHtml(F)}
+  root.innerHTML = `${chipsHtml(F)}
   <div class="grid g-kpi">
     ${kpi('k1', 'Pedidos emitidos', fmtInt(S.valid), `${fmtInt(S.uni)} unidades · ${fmtInt(S.vol)} volumes`, 'Pedidos válidos (exceto cancelados) com Emitido em dentro do período.')}
     ${kpi('k2', 'SLA D+2 (OTD)', fmtPct(S.otd), `${otdBadge(S.otd)} meta ${fmtPct(SLA_TARGET, 0)}`, 'Expedidos até o fim do dia D+2 ÷ pedidos com resultado definido (expedidos + em aberto com prazo vencido).')}
@@ -324,8 +319,8 @@ function renderOverview(root, F) {
     ${kpi('k7', 'Pedidos com corte', fmtPct(S.corteRate), `${fmtInt(S.corte)} com corte (falta de estoque)`, 'Status COM CORTE / GERADA COM CORTE ÷ pedidos válidos.')}
   </div>
   <div class="grid g3">
-    <div class="card"><div class="card-head"><div><h3>Pedidos por dia de emissão × situação do SLA</h3><div class="desc">Clique em um dia para filtrar o período. A linha marca a capacidade diária configurada.</div></div></div>
-      ${legend(['ok', 'late', 'open', 'overdue'].map((k) => [COLORS[k], STATE_LABEL[k]]).concat([['var(--text-primary)', 'Capacidade', true]]))}
+    <div class="card"><div class="card-head"><div><h3>Pedidos por dia de emissão × situação do SLA</h3><div class="desc">Clique em um dia para filtrar o período</div></div></div>
+      ${legend(['ok', 'late', 'open', 'overdue'].map((k) => [COLORS[k], STATE_LABEL[k]]))}
       <div class="chart-box" id="c-daily"></div></div>
     <div class="card"><h3>Leitura automática</h3><div class="desc">Principais sinais do recorte selecionado</div><div class="insights" id="insights"></div></div>
   </div>
@@ -347,7 +342,6 @@ function renderOverview(root, F) {
     categories: B.days.map(d2), height: 300, stacked: true,
     xLabel: (i) => d2(B.days[i]),
     series: ['ok', 'late', 'open', 'overdue'].map((k) => ({ key: k, label: STATE_LABEL[k], color: COLORS[k], values: B[k] })),
-    refs: [{ values: B.days.map(capOf), cls: 'cap' }],
     tooltip: (i) => tt(`${WD[new Date(B.days[i]).getDay()]} ${d3(B.days[i])}`, [
       ...['ok', 'late', 'open', 'overdue'].map((k) => [COLORS[k], STATE_LABEL[k], fmtInt(B[k][i])]),
       ['', 'Total emitido', fmtInt(B.valid[i])], ['', 'Unidades', fmtInt(B.uni[i])], ['', 'SLA D+2', fmtPct(B.otd[i])], ['', 'Cancelados', fmtInt(B.cancel[i])]]),
@@ -456,10 +450,7 @@ function renderSla(root, F) {
     <div class="card"><h3>Distribuição D+n</h3><div class="desc">Expedidos por dias decorridos desde a emissão</div>${legend([['var(--series-1)', 'Até D+2'], ['var(--serious)', 'Após D+2']])}<div class="chart-box" id="c-dn2"></div></div>
   </div>
   <div class="card mt"><div class="card-head"><div><h3>Evolução semanal</h3><div class="desc">Semanas por data de emissão (domingo a sábado)</div></div></div><div id="t-week"></div></div>
-  <div class="grid g2 mt">
-    <div class="card"><h3>SLA por operação (classificação)</h3><div class="desc">Clique para filtrar</div><div id="t-op"></div></div>
-    <div class="card"><h3>SLA por canal de venda</h3><div class="desc">Marketplace vs demais canais</div><div id="t-canal"></div></div>
-  </div>`;
+  <div class="card mt"><h3>SLA por operação (classificação)</h3><div class="desc">Clique para filtrar</div><div id="t-op"></div></div>`;
   columnChart($('#c-wd'), {
     categories: WD, height: 240, stacked: true,
     series: [{ key: 'otd', color: 'var(--series-1)', values: wd.map((x) => (x.m ? x.ok / x.m : 0)) }],
@@ -478,7 +469,6 @@ function renderSla(root, F) {
   ];
   table($('#t-week'), 'week', cols('Semana'), weeks, { sortKey: 'w', sortDir: -1, footer: aggRow('Total', F) });
   table($('#t-op'), 'sla-op', cols('Operação'), [...groupBy(F, (r) => r.op)].map(([k, rows]) => aggRow(k, rows)).filter((r) => r.pedidos), { onRow: (r) => setFilterOnly('op', r.name) });
-  table($('#t-canal'), 'sla-canal', cols('Canal'), [...groupBy(F, (r) => r.canal)].map(([k, rows]) => aggRow(k, rows)).filter((r) => r.pedidos), { onRow: (r) => setFilterOnly('canal', r.name) });
 }
 
 // ---------------------------------------------------------------- Capacidade
@@ -612,8 +602,8 @@ function renderOps(root, F) {
   </div>
   <div class="card mt"><h3>Por operação (classificação tipo pedido)</h3><div class="desc">Clique para filtrar</div><div id="t-op2"></div></div>
   <div class="grid g2 mt">
-    <div class="card"><h3>Por segmento</h3><div class="desc">Agrupamento das classificações (E-commerce = B110 MIDEA + B149 Emb. alt. livre)</div><div id="t-seg"></div></div>
-    <div class="card"><h3>Perfil dos pedidos</h3><div class="desc">Pedidos por quantidade de unidades</div><div id="c-prof"></div></div>
+    <div class="card"><h3>Perfil dos pedidos · unidades</h3><div class="desc">Pedidos por quantidade de unidades</div><div id="c-prof"></div></div>
+    <div class="card"><h3>Perfil dos pedidos · SKUs</h3><div class="desc">Pedidos por quantidade de SKUs distintos</div><div id="c-sku"></div></div>
   </div>`;
   hbarChart($('#c-stage'), st.map((s) => ({ label: s.label, value: s.med || 0, display: fmtHours(s.med), color: 'var(--series-1)', tooltip: tt(s.label, [['', 'Mediana (P50)', fmtHours(s.med)], ['', 'P90', fmtHours(s.p90)], ['', 'Média', fmtHours(s.avg)], ['', 'Pedidos medidos', fmtInt(s.n)]]) })));
   hbarChart($('#c-status'), status.map((s) => ({ label: s.k, value: s.n, color: s.k === 'CANCELADO' || s.k.includes('CORTE') ? 'var(--serious)' : 'var(--series-1)', tooltip: tt(s.k, [['', 'Pedidos', fmtInt(s.n)], ['', '% do recorte', fmtPct(s.n / (F.length || 1))]]) })));
@@ -627,7 +617,8 @@ function renderOps(root, F) {
   table($('#t-op2'), 'op2', cols('Operação'), [...groupBy(F, (r) => r.op)].map(([k, rs]) => aggRow(clsName.get(k) || k, rs)).filter((r) => r.pedidos || r.s.cancel), {
     onRow: (r) => setFilterOnly('op', /^(B\d{3}_B\d{3})/.exec(r.name)?.[1] || r.name),
   });
-  table($('#t-seg'), 'seg', cols('Segmento').filter((c) => ['name', 'pedidos', 'otd', 'dnAvg', 'overdue'].includes(c.key)), [...groupBy(F, (r) => r.seg)].map(([k, rs]) => aggRow(k, rs)));
+  const skuProf = [['1 SKU', (r) => r.sku === 1], ['2 SKUs', (r) => r.sku === 2], ['3 a 5', (r) => r.sku >= 3 && r.sku <= 5], ['6 ou mais', (r) => r.sku > 5]];
+  hbarChart($('#c-sku'), skuProf.map(([l, f]) => { const n = valid.filter(f).length; return { label: l, value: n, display: fmtPct(n / (valid.length || 1), 1), tooltip: tt(l, [['', 'Pedidos', fmtInt(n)]]) }; }));
   hbarChart($('#c-prof'), prof.map(([l, f]) => { const n = valid.filter(f).length; return { label: l, value: n, display: fmtPct(n / (valid.length || 1), 1), tooltip: tt(l, [['', 'Pedidos', fmtInt(n)]]) }; }));
 }
 
@@ -674,7 +665,7 @@ function renderBacklog(root, F) {
     b.onclick = () => { state.backlogMode = b.dataset.v; render(); };
   });
   const cols = [
-    { key: 'pedido', label: 'Pedido' }, { key: 'nf', label: 'NF' }, { key: 'op', label: 'Operação' }, { key: 'canal', label: 'Canal' },
+    { key: 'pedido', label: 'Pedido' }, { key: 'nf', label: 'NF' }, { key: 'op', label: 'Operação' },
     { key: 'transp', label: 'Transportadora', fmt: (v) => esc(shortCarrier(v)), csv: (r) => r.transp }, { key: 'status', label: 'Status WMS' },
     { key: 'etapa', label: 'Etapa' }, { key: 'emiDay', label: 'Emitido em', num: true, fmt: d3, csv: (r) => d3(r.emiDay) },
     { key: 'dueDay', label: 'Prazo D+2', num: true, fmt: d3, csv: (r) => d3(r.dueDay) },
@@ -700,35 +691,43 @@ function renderData(root) {
   const A = state.all;
   const emis = A.map((r) => r.emiDay).filter((v) => v != null);
   const noEmi = A.filter((r) => r.emiDay == null).length;
-  const canal = state.options.canal;
-  const segs = state.options.seg;
-  root.innerHTML = `${canalAlert()}
+  const total = state.source?.totalRows;
+  const ops = state.options.op;
+  root.innerHTML = `
   <div class="grid g-kpi">
-    ${kpi('d1', 'Linhas na base', fmtInt(A.length), esc(state.source?.file || ''), '')}
-    ${kpi('d2', 'Emissões entre', emis.length ? d2(Math.min(...emis)) + ' e ' + d2(Math.max(...emis)) : '–', 'campo Emitido em', '')}
-    ${kpi('d3', 'Sem data de emissão', fmtInt(noEmi), fmtPct(noEmi / A.length) + ' — fora dos indicadores', '')}
-    ${kpi('d4', 'Canal preenchido', fmtPct(1 - (canal.find((c) => c.value === 'NÃO INFORMADO')?.n || 0) / A.length), canal.map((c) => `${c.value}: ${fmtInt(c.n)}`).join(' · '), '')}
+    ${kpi('d1', 'Linhas na extração', total ? fmtInt(total) : '–', esc(state.source?.file || ''), 'Total de linhas do arquivo exportado do WMS, antes do tratamento.')}
+    ${kpi('d2', 'Pedidos marketplace', fmtInt(A.length), total ? fmtPct(A.length / total) + ' da extração' : '', 'Linhas com Canal de Venda = MARKETPLACE — o único escopo deste painel.')}
+    ${kpi('d3', 'Descartados na carga', total ? fmtInt(total - A.length) : '–', 'demais canais / canal não informado', 'Linhas de outros canais são removidas antes de salvar a base.')}
+    ${kpi('d4', 'Emissões entre', emis.length ? d2(Math.min(...emis)) + ' e ' + d2(Math.max(...emis)) : '–', 'campo Emitido em', '')}
+    ${kpi('d5', 'Sem data de emissão', fmtInt(noEmi), fmtPct(A.length ? noEmi / A.length : null) + ' — fora dos indicadores', '')}
   </div>
   <div class="grid g2">
-    <div class="card"><h3>Pedidos por segmento (base completa)</h3><div class="desc">Sem filtros aplicados</div><div id="c-seg"></div></div>
+    <div class="card"><h3>Pedidos marketplace por operação</h3><div class="desc">Base completa, sem filtros</div><div id="c-opall"></div></div>
     <div class="card"><h3>Atualizar a base</h3><div class="desc">Exporte do Senior WMS o mesmo relatório (CSV) e carregue aqui</div>
-      <div class="drop" id="drop2"><p><b>Arraste o CSV aqui</b> ou clique para selecionar</p><p class="note">Processamento 100% local. O campo Destinatário (dado pessoal) é descartado na leitura.</p></div></div>
+      <div class="drop" id="drop2">${ICON_SHEET}<p><b>Arraste o CSV aqui</b> ou clique para selecionar</p><p class="note">Processamento 100% local. Na carga, a base é tratada: ficam apenas pedidos <b>MARKETPLACE</b> e o campo Destinatário (dado pessoal) é descartado.</p></div></div>
   </div>
+  <div class="card mt"><h3>Tratamento da base</h3><div class="desc">O que acontece com a extração ao ser carregada</div>
+    <ol class="steps">
+      <li><b>Leitura</b> do CSV exportado do Senior WMS (UTF-8 ou Windows-1252, separador vírgula ou ponto e vírgula).</li>
+      <li><b>Escopo marketplace:</b> mantém só as linhas com <code>Canal de Venda = MARKETPLACE</code>; os demais canais e linhas sem canal são descartados.</li>
+      <li><b>Privacidade:</b> remove a coluna Destinatário.</li>
+      <li><b>Normalização:</b> converte datas, quantidades, operação (ex.: B124_B110) e calcula prazo D+2, D+n e situação do SLA de cada pedido.</li>
+      <li><b>Armazenamento local:</b> a base tratada fica salva neste navegador até a próxima carga.</li>
+    </ol></div>
   <div class="card mt"><h3>Definições dos indicadores</h3><div class="desc">Regras aplicadas em todo o painel</div>
     <dl class="def">
-      <dt>Data de referência</dt><dd>Todos os filtros de período usam <b>Emitido em</b> (data de emissão do pedido de e-commerce). Pedidos sem essa data ficam fora dos indicadores.</dd>
+      <dt>Escopo</dt><dd>Somente pedidos com <b>Canal de Venda = MARKETPLACE</b>.</dd>
+      <dt>Data de referência</dt><dd>Todos os filtros de período usam <b>Emitido em</b>. Pedidos sem essa data ficam fora dos indicadores.</dd>
       <dt>Prazo (SLA D+2)</dt><dd>Fim do dia D+2 a partir da emissão (ex.: emitido seg → expedir até 23:59 de qua). Em <b>dias úteis</b>, sábados e domingos não contam (feriados não considerados).</dd>
       <dt>SLA D+2 (OTD)</dt><dd>Expedidos no prazo ÷ (expedidos + pedidos em aberto com prazo vencido). Pedidos em aberto ainda no prazo não entram no cálculo. Meta: ${fmtPct(SLA_TARGET, 0)}.</dd>
       <dt>Prazo médio (D+n)</dt><dd>Média de dias corridos (ou úteis) entre a data de emissão e a data de expedição.</dd>
       <dt>Lead time</dt><dd>Horas entre <b>Cadastrada em</b> e <b>Expedido em</b>; mostrado em mediana (P50) e P90 por ser robusto a outliers.</dd>
       <dt>Backlog</dt><dd>Pedidos emitidos no período, não cancelados e sem data de expedição. <b>Atrasado</b> quando o prazo D+2 já passou em relação à data/hora da extração.</dd>
-      <dt>Segmento</dt><dd>Derivado da classificação: B110 (MIDEA) e B149 (Emb. alt. livre) = <b>E-commerce</b>; B412/B413 = Garantia; B114/B130 = Peças &amp; Lojas; B416 = Blue Service; B137 = Avaria/Rejeito.</dd>
-      <dt>Operação</dt><dd>Código da classificação (ex.: B123_B110, B124_B110) — mesma visão usada pelo time comercial.</dd>
-      <dt>Canal de venda</dt><dd>Campo "Canal de Venda" do WMS. Vazio = NÃO INFORMADO.</dd>
-      <dt>Capacidade</dt><dd>Configurável na aba Expedição &amp; Capacidade (padrão 1.500 seg–sex, 700 sáb, 0 dom). Ocupação = expedidos no dia ÷ capacidade.</dd>
+      <dt>Operação</dt><dd>Código da classificação do pedido (ex.: B123_B110, B124_B110).</dd>
+      <dt>Capacidade</dt><dd>Configurável na aba Expedição &amp; Capacidade. Ocupação = expedidos no dia ÷ capacidade.</dd>
       <dt>Data/hora de referência</dt><dd>Maior data/hora encontrada na extração (${dt(state.now)}) — usada como "agora" para atrasos e aging.</dd>
     </dl></div>`;
-  hbarChart($('#c-seg'), segs.map((s) => ({ label: s.value, value: s.n, tooltip: tt(s.value, [['', 'Linhas', fmtInt(s.n)], ['', '% da base', fmtPct(s.n / A.length)]]) })));
+  hbarChart($('#c-opall'), ops.map((s) => ({ label: s.value, value: s.n, tooltip: tt(s.value, [['', 'Pedidos', fmtInt(s.n)], ['', '% do marketplace', fmtPct(s.n / (A.length || 1))]]) })));
   bindDrop($('#drop2'));
 }
 
@@ -745,6 +744,7 @@ $('#nav').addEventListener('click', (e) => {
   if (!b) return;
   state.view = b.dataset.view;
   location.hash = state.view;
+  document.documentElement.classList.remove('nav-open');
   render();
   window.scrollTo({ top: 0 });
 });
@@ -765,10 +765,22 @@ $('#fRule').addEventListener('click', (e) => {
   buildFilters(); render();
 });
 $('#fReset').addEventListener('click', () => {
-  state.sel = { seg: new Set(['E-commerce']), canal: null, op: null, transp: null };
-  state.preset = '30'; applyPreset('30');
+  state.sel = { op: null, transp: null };
+  state.preset = 'all'; applyPreset('all');
   buildFilters(); saveFilters(); render();
 });
+// menu: desktop recolhe para trilho de ícones; em telas pequenas vira gaveta
+const mobileNav = () => matchMedia('(max-width: 900px)').matches;
+const root = document.documentElement;
+function syncMenuAria() { $('#btnMenu').setAttribute('aria-expanded', String(mobileNav() ? root.classList.contains('nav-open') : !root.classList.contains('side-collapsed'))); }
+$('#btnMenu').addEventListener('click', () => {
+  if (mobileNav()) root.classList.toggle('nav-open');
+  else { root.classList.toggle('side-collapsed'); localStorage.setItem('cm-collapsed', root.classList.contains('side-collapsed') ? '1' : '0'); setTimeout(render, 240); }
+  syncMenuAria();
+});
+$('#scrim').addEventListener('click', () => { root.classList.remove('nav-open'); syncMenuAria(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && root.classList.contains('nav-open')) { root.classList.remove('nav-open'); syncMenuAria(); } });
+syncMenuAria();
 $('#btnUpload').addEventListener('click', () => $('#fileInput').click());
 $('#fileInput').addEventListener('change', (e) => { if (e.target.files[0]) handleFile(e.target.files[0]); e.target.value = ''; });
 $('#btnTheme').addEventListener('click', () => {

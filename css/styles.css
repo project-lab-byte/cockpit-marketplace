@@ -328,3 +328,7 @@ table.data tfoot td { font-weight: 650; border-top: 1px solid var(--axis); posit
 .dlg-err { color: var(--bad-text); font-size: 13px; font-weight: 600; margin: 8px 0 0; }
 .dlg-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 @media (max-width: 900px) { .pill-sub, .pill-local { display: none; } .pill { padding: 4px 10px; font-size: 11.5px; } .pill > span:last-child { max-width: 150px; overflow: hidden; text-overflow: ellipsis; } }
+.dlg-input { min-width: 0; }
+.dlg-name { font-family: var(--font); margin-bottom: 12px; }
+.dialog { overflow-x: hidden; }
+@media (max-width: 480px) { .dialog { padding: 18px 16px; } .dlg-actions .btn { flex: 1; height: auto; min-height: 36px; } }

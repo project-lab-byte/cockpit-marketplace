@@ -20,19 +20,17 @@ export const clearToken = () => { try { localStorage.removeItem(K_TOKEN); } catc
 
 const gh = (token) => ({ Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' });
 
-/** Confere se o token tem escrita no repositório. Devolve { ok, login, erro }. */
+/** Confere se o token tem escrita no repositório. Devolve { ok, erro }. */
 export async function checkToken(token, repo = repoName()) {
   try {
     const r = await fetch(`https://api.github.com/repos/${repo}`, { headers: gh(token), cache: 'no-store' });
     if (r.status === 401) return { ok: false, erro: 'Token inválido ou expirado.' };
-    if (!r.ok) return { ok: false, erro: 'O token não tem acesso a este repositório.' };
+    if (!r.ok) return { ok: false, erro: 'Token sem permissão para publicar.' };
     const j = await r.json();
-    if (j.permissions && j.permissions.push === false) return { ok: false, erro: 'O token não tem permissão de escrita (Contents: Read and write).' };
-    let login = '';
-    try { const u = await fetch('https://api.github.com/user', { headers: gh(token) }); if (u.ok) login = (await u.json()).login || ''; } catch { /* opcional */ }
-    return { ok: true, login };
+    if (j.permissions && j.permissions.push === false) return { ok: false, erro: 'Token sem permissão para publicar.' };
+    return { ok: true };
   } catch {
-    return { ok: false, erro: 'Sem conexão com o GitHub.' };
+    return { ok: false, erro: 'Sem conexão. Tente de novo.' };
   }
 }
 
@@ -56,9 +54,9 @@ export async function publish(token, payload, repo = repoName()) {
   });
   if (!r.ok) {
     throw new Error(r.status === 401 ? 'Token inválido ou expirado.'
-      : r.status === 403 || r.status === 404 ? 'O token não tem permissão de escrita neste repositório.'
+      : r.status === 403 || r.status === 404 ? 'Token sem permissão para publicar.'
       : r.status === 409 ? 'Outra pessoa publicou ao mesmo tempo. Tente de novo.'
-      : `GitHub respondeu ${r.status}.`);
+      : `Falha ao publicar (erro ${r.status}). Tente de novo.`);
   }
 }
 

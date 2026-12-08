@@ -113,11 +113,13 @@ export function normalize(matrix) {
   return out;
 }
 
-/** Remove dados pessoais (destinatário) antes de persistir/publicar. */
+/**
+ * Privacidade (lista branca): mantém só as colunas que o painel usa e descarta o Destinatário.
+ * Qualquer coluna nova que o WMS passe a exportar também é descartada.
+ */
 export function anonymizeMatrix(matrix) {
-  const idx = matrix[0].findIndex((h) => COLS[norm(h)] === 'dest');
-  if (idx < 0) return matrix;
-  return matrix.map((r) => r.filter((_, j) => j !== idx));
+  const keep = matrix[0].map((h, j) => ({ j, k: COLS[norm(h)] })).filter((c) => c.k && c.k !== 'dest').map((c) => c.j);
+  return matrix.map((r) => keep.map((j) => r[j]));
 }
 
 export const MARKETPLACE = 'MARKETPLACE';

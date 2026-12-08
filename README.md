@@ -37,7 +37,27 @@ Painel web para diretoria e gerência acompanharem os pedidos de **marketplace**
 | Backlog atrasado | não expedido, não cancelado e com prazo vencido na data/hora da extração |
 | Escopo | apenas `Canal de Venda = MARKETPLACE` |
 
-## Como usar
+## Atualizar a base para o time
+
+1. Clique no ícone de planilha (menu lateral) e escolha o CSV exportado do Senior WMS. O painel trata a base (só MARKETPLACE, sem Destinatário) e mostra na hora, **só para você**.
+2. Na janela que abre, clique em **Publicar para o time**. A base tratada é gravada em `data/publicado/marketplace.json` e o GitHub Pages republica o site em cerca de 1 minuto. Cada publicação substitui a anterior.
+3. Quem estiver com o painel aberto recebe o aviso **"Nova base disponível · Atualizar agora"**. Quem abrir depois já vê a base nova.
+
+**Selo de atualização (topo):** mostra há quanto tempo a base foi extraída do WMS. 🟢 até 2 h · 🟡 até 4 h · 🔴 acima disso. O horário vem do número no nome `Exportacao_<número>.csv`; sem ele, vale a última data/hora encontrada na base. A aba do navegador também mostra a cor. Abaixo do selo aparece quem publicou e quando. Clicar no selo procura uma base mais nova.
+
+### Token de publicação (uma vez por computador)
+Publicar exige um token do GitHub com escrita **só** neste repositório:
+
+1. Logado como dono do repositório, abra **[Fine-grained tokens › Generate new token](https://github.com/settings/personal-access-tokens/new)**.
+2. **Repository access:** *Only select repositories* → `project-lab-byte/cockpit-marketplace`.
+3. **Permissions › Repository permissions › Contents:** *Read and write* (nada além disso).
+4. Defina a validade, gere e cole o token na janela de publicação. Ele fica salvo **só naquele navegador** (pode ser removido pela mesma janela).
+
+Quem só consulta o painel não precisa de token.
+
+> O repositório é público: a base publicada fica visível no GitHub (pedido, NF, transportadora, datas). Ela nunca contém o Destinatário nem colunas fora da lista usada pelo painel.
+
+## Uso local (desenvolvimento)
 
 Requer apenas **Node.js 18+** (sem `npm install`).
 
@@ -48,13 +68,13 @@ npm start              # http://localhost:5173
 npm test               # testes das regras de SLA
 ```
 
-Sem `data/dataset.json`, o painel abre a tela de upload: basta arrastar o CSV exportado do WMS. A base fica salva no navegador (IndexedDB) até a próxima carga.
+Ordem de carga ao abrir o painel: base publicada (`data/publicado/marketplace.json`) → base importada neste navegador e ainda não publicada, se for mais nova → `data/dataset.json` local.
 
-### Publicação (GitHub Pages)
+### Site (GitHub Pages)
 
-`Settings → Pages → Deploy from a branch → main / (root)`. O site publicado **não contém dados**: cada usuário carrega a extração no próprio navegador.
+`Settings → Pages → Deploy from a branch → main / (root)`. Cada publicação de base é um commit em `data/publicado/`, que dispara a atualização do site.
 
-> **Privacidade:** o repositório é público, por isso `data/` está no `.gitignore` e o campo **Destinatário** (dado pessoal) é descartado na leitura.
+> **Privacidade:** o CSV bruto e `data/dataset.json` ficam fora do git (`.gitignore`). Na leitura, só as colunas usadas pelo painel são mantidas e o **Destinatário** é descartado.
 
 ## Estrutura
 
@@ -65,6 +85,7 @@ js/parser.js        leitura do CSV e normalização (navegador + Node)
 js/metrics.js       regras de SLA D+2 e agregações
 js/charts.js        gráficos SVG (sem dependências)
 js/app.js           estado, filtros e telas
+js/publish.js       publicação no GitHub, selo de atualização e aviso de base nova
 scripts/            build da base e servidor local
 tests/              testes das regras de negócio
 ```

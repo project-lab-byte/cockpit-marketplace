@@ -1,5 +1,6 @@
 import { parseCSV, normalize, anonymizeMatrix, onlyMarketplace, MARKETPLACE, dayStart, DAY } from './parser.js';
 import { applySla, refNow, summarize, groupBy, median, quantile, mean, stageTimes, pipelineStage, PIPELINE_ORDER, SLA_TARGET, addDays } from './metrics.js';
+import { fetchPublished, publish, checkToken, getToken, saveToken, clearToken, repoName, extractionTime, freshness, ago, FRESH } from './publish.js';
 import { columnChart, lineChart, hbarChart, heatmap, sparkline, fmtInt, fmtPct, fmtNum, fmtHours, showTip, hideTip } from './charts.js';
 
 // ---------------------------------------------------------------- estado
@@ -74,15 +75,24 @@ function idb() {
 async function idbGet(k) { const db = await idb(); return new Promise((res) => { const q = db.transaction(STORE).objectStore(STORE).get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(null); }); }
 async function idbSet(k, v) { const db = await idb(); return new Promise((res, rej) => { const t = db.transaction(STORE, 'readwrite'); t.objectStore(STORE).put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
 
+/**
+ * Origem da base ao abrir o painel:
+ *  1. a base PUBLICADA para o time (data/publicado/marketplace.json), sempre que existir;
+ *  2. uma base importada neste navegador e ainda não publicada, se for mais nova que a publicada;
+ *  3. data/dataset.json (uso local, npm run build:data).
+ */
 async function loadInitial() {
-  try {
-    const saved = await idbGet('dataset');
-    if (saved && saved.matrix) return ingest(saved.matrix, saved.meta);
-  } catch (e) { console.warn('IndexedDB indisponível', e); }
+  const pub = await fetchPublished();
+  let saved = null;
+  try { saved = await idbGet('dataset'); } catch (e) { console.warn('IndexedDB indisponível', e); }
+  const localNewer = saved?.matrix && saved.meta?.unpublished && (!pub || (saved.meta.loadedAt || 0) > (pub.meta.publishedAt || 0));
+  if (localNewer) return ingest(saved.matrix, saved.meta);
+  if (pub) return ingest(pub.matrix, { ...pub.meta, origin: 'published' });
+  if (saved?.matrix) return ingest(saved.matrix, saved.meta);
   try {
     const r = await fetch('data/dataset.json', { cache: 'no-store' });
-    if (r.ok) { const j = await r.json(); return ingest(j.matrix, j.meta); }
-  } catch (e) { /* sem base publicada */ }
+    if (r.ok) { const j = await r.json(); return ingest(j.matrix, { ...j.meta, origin: 'build' }); }
+  } catch (e) { /* sem base */ }
   showEmpty();
 }
 
@@ -95,18 +105,21 @@ async function handleFile(file) {
     const mk = onlyMarketplace(anonymizeMatrix(parseCSV(text)));
     if (!mk.kept) throw new Error('nenhum pedido com Canal de Venda = MARKETPLACE foi encontrado nesta extração.');
     const matrix = mk.matrix;
-    const meta = { file: file.name, loadedAt: Date.now(), totalRows: mk.total };
+    const meta = { file: file.name, loadedAt: Date.now(), totalRows: mk.total, unpublished: true, origin: 'local' };
     ingest(matrix, meta);
     await idbSet('dataset', { matrix, meta }).catch((e) => console.warn(e));
+    openPublish(true);
   } catch (e) {
     alert('Não foi possível ler o arquivo: ' + e.message);
   } finally { $('#loading').hidden = true; }
 }
 
-function ingest(matrix, meta) {
+function ingest(matrix, meta = {}) {
+  matrix = onlyMarketplace(anonymizeMatrix(matrix)).matrix; // garante escopo e privacidade também em bases antigas
+  state.matrix = matrix;
   state.all = normalize(matrix).filter((r) => r.canal === MARKETPLACE); // escopo: somente marketplace
   state.now = refNow(state.all);
-  state.source = { ...meta, totalRows: meta?.totalRows ?? matrix.length - 1, rows: state.all.length };
+  state.source = { ...meta, totalRows: meta.totalRows ?? matrix.length - 1, rows: state.all.length, extractedAt: meta.extractedAt || extractionTime(meta.file, state.now) };
   if (!state.all.length) { showEmpty(); alert('Nenhum pedido com Canal de Venda = MARKETPLACE nesta base.'); return; }
   // opções dos filtros
   const count = (k) => { const m = new Map(); state.all.forEach((r) => m.set(r[k], (m.get(r[k]) || 0) + 1)); return [...m].sort((a, b) => b[1] - a[1]).map(([value, n]) => ({ value, n })); };
@@ -120,10 +133,120 @@ function ingest(matrix, meta) {
   applySla(state.all, state.rule, state.now);
   $('#empty').hidden = true;
   $('#filters').hidden = false;
-  $('#srcInfo').innerHTML = `<b>${esc(meta?.file || 'Base')}</b><br>${fmtInt(state.all.length)} pedidos marketplace · dados até ${dt(state.now)}`;
-  $('#stamp').innerHTML = `Dados atualizados até<br><b>${dt(state.now)}</b>`;
+  $('#srcInfo').innerHTML = `<b>${esc(meta.file || 'Base')}</b><br>${fmtInt(state.all.length)} pedidos marketplace · dados até ${dt(state.now)}`;
+  hideBanner();
+  renderStatus();
   buildFilters();
   render();
+}
+
+// ---------------------------------------------------------------- selo de atualização e publicação
+function renderStatus() {
+  const s = state.source;
+  const box = $('#status');
+  if (!s) { box.innerHTML = ''; return; }
+  const lvl = freshness(s.extractedAt);
+  const label = { good: 'Base atualizada', warn: 'Base com atraso', bad: 'Base desatualizada' }[lvl];
+  const who = s.publishedBy ? ` por @${esc(s.publishedBy)}` : '';
+  const tip = [`Arquivo: ${s.file || '–'}`, `Extraída do WMS: ${dt(s.extractedAt)}`, s.publishedAt ? `Publicada${s.publishedBy ? ' por @' + s.publishedBy : ''}: ${dt(s.publishedAt)}` : 'Ainda não publicada para o time', `Verde até ${FRESH.greenH} h · amarelo até ${FRESH.yellowH} h`].join('\n');
+  const local = s.unpublished
+    ? `<button class="pill pill-local" id="stPub" title="Esta base está só neste navegador. Clique para publicar para o time.">● Só neste navegador · Publicar</button>` : '';
+  box.innerHTML = `<button class="pill pill-${lvl}" id="stFresh" title="${esc(tip)}"><span class="pill-dot"></span><span><b>${label}</b> · extraída ${ago(s.extractedAt)}</span></button>
+    <div class="pill-sub">${s.publishedAt ? `Publicada${who} em ${dt(s.publishedAt)}` : `Dados até ${dt(state.now)}`}</div>${local}`;
+  $('#stFresh').onclick = () => checkForUpdate(true);
+  if ($('#stPub')) $('#stPub').onclick = () => openPublish(false);
+  document.title = `${lvl === 'good' ? '🟢' : lvl === 'warn' ? '🟡' : '🔴'} Cockpit Marketplace`;
+}
+setInterval(() => state.source && renderStatus(), 60000);
+
+function showBanner(kind, html, action) {
+  const b = $('#banner');
+  b.className = 'banner banner-' + kind;
+  b.innerHTML = `<div>${html}</div>${action ? `<button class="btn primary" id="bnAct">${action.label}</button>` : ''}<button class="bn-x" id="bnX" aria-label="Fechar">×</button>`;
+  b.hidden = false;
+  if (action) $('#bnAct').onclick = action.fn;
+  $('#bnX').onclick = hideBanner;
+}
+function hideBanner() { $('#banner').hidden = true; }
+
+/** Procura base nova publicada por outra pessoa (sem token). */
+let lastSeenPub = 0;
+async function checkForUpdate(manual = false) {
+  const pub = await fetchPublished();
+  const cur = state.source?.publishedAt || 0;
+  if (!pub) { if (manual) toast('Nenhuma base publicada ainda.'); return; }
+  const t = pub.meta.publishedAt || 0;
+  if (t > cur && !(state.source?.unpublished && (state.source.loadedAt || 0) > t)) {
+    if (manual) { ingest(pub.matrix, { ...pub.meta, origin: 'published' }); toast('Base atualizada ✓'); return; }
+    if (t === lastSeenPub) return;
+    lastSeenPub = t;
+    showBanner('info', `<b>Nova base disponível</b> — publicada${pub.meta.publishedBy ? ' por @' + esc(pub.meta.publishedBy) : ''} em ${dt(t)} (extraída ${ago(pub.meta.extractedAt || t)}).`,
+      { label: 'Atualizar agora', fn: () => ingest(pub.matrix, { ...pub.meta, origin: 'published' }) });
+  } else if (manual) toast('Você já está vendo a base mais recente.');
+}
+setInterval(() => document.visibilityState === 'visible' && checkForUpdate(), 120000);
+document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && checkForUpdate());
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast.h);
+  toast.h = setTimeout(() => (t.hidden = true), 4000);
+}
+
+function openPublish(afterImport) {
+  const d = $('#pubDialog');
+  const s = state.source;
+  const token = getToken();
+  $('#pubIntro').innerHTML = afterImport
+    ? `<b>Base carregada:</b> ${fmtInt(s.rows)} pedidos marketplace (de ${fmtInt(s.totalRows)} linhas da extração). Por enquanto ela está só neste navegador.`
+    : `Envie a base atual (${fmtInt(s.rows)} pedidos marketplace) para que todo o time veja os mesmos números.`;
+  $('#pubTokenBox').hidden = !!token;
+  $('#pubTokenOk').hidden = !token;
+  $('#pubToken').value = '';
+  $('#pubErr').hidden = true;
+  $('#pubRepo').textContent = repoName();
+  d.showModal();
+}
+
+async function doPublish() {
+  const btn = $('#pubGo');
+  const err = $('#pubErr');
+  err.hidden = true;
+  let token = getToken();
+  const typed = $('#pubToken').value.trim();
+  if (!token && !typed) { err.textContent = 'Cole o token de publicação.'; err.hidden = false; return; }
+  btn.disabled = true; btn.textContent = 'Publicando…';
+  try {
+    const chk = await checkToken(token || typed);
+    if (!chk.ok) { if (token) { clearToken(); $('#pubTokenBox').hidden = false; $('#pubTokenOk').hidden = true; } throw new Error(chk.erro); }
+    if (!token) { token = typed; if ($('#pubRemember').checked) saveToken(token); }
+    const meta = { ...state.source, unpublished: false, origin: 'published', publishedAt: Date.now(), publishedBy: chk.login || '' };
+    delete meta.rows;
+    const payload = { meta, matrix: state.matrix };
+    await publish(token, payload);
+    state.source = { ...state.source, ...meta };
+    await idbSet('dataset', { matrix: state.matrix, meta }).catch(() => {});
+    lastSeenPub = meta.publishedAt;
+    $('#pubDialog').close();
+    renderStatus();
+    showBanner('ok', `<b>Base publicada ✓</b> O site do time é atualizado em cerca de 1 minuto — quem estiver com o painel aberto verá o aviso de nova base.`);
+    waitDeploy(meta.publishedAt);
+  } catch (e) {
+    err.textContent = e.message; err.hidden = false;
+  } finally { btn.disabled = false; btn.textContent = 'Publicar para o time'; }
+}
+
+/** Confirma (sem token) quando o site já está servindo a base enviada. */
+function waitDeploy(t) {
+  let n = 0;
+  const id = setInterval(async () => {
+    n++;
+    const pub = await fetchPublished();
+    if (pub && pub.meta.publishedAt >= t) { clearInterval(id); showBanner('ok', `<b>Pronto: o time já está vendo a base nova</b> (publicada em ${dt(t)}).`); }
+    else if (n >= 15) { clearInterval(id); showBanner('warn', 'A base foi enviada, mas o site ainda não refletiu a mudança. Confira a aba <b>Actions</b> do repositório no GitHub.'); }
+  }, 20000);
 }
 
 function showEmpty() {
@@ -706,6 +829,15 @@ function renderData(root) {
     <div class="card"><h3>Atualizar a base</h3><div class="desc">Exporte do Senior WMS o mesmo relatório (CSV) e carregue aqui</div>
       <div class="drop" id="drop2">${ICON_SHEET}<p><b>Arraste o CSV aqui</b> ou clique para selecionar</p><p class="note">Processamento 100% local. Na carga, a base é tratada: ficam apenas pedidos <b>MARKETPLACE</b> e o campo Destinatário (dado pessoal) é descartado.</p></div></div>
   </div>
+  <div class="card mt"><div class="card-head"><div><h3>Publicação para o time</h3><div class="desc">Quem abre o painel vê sempre a última base publicada</div></div>
+    <div class="tools"><button class="btn primary" id="dPub">Publicar base atual</button></div></div>
+    <dl class="def">
+      <dt>Situação</dt><dd>${state.source.unpublished ? '<b>Base só neste navegador</b> — ainda não publicada' : state.source.publishedAt ? 'Publicada para o time' : 'Base local de desenvolvimento'}</dd>
+      <dt>Extraída do WMS</dt><dd>${dt(state.source.extractedAt)} (${ago(state.source.extractedAt)})</dd>
+      <dt>Publicada</dt><dd>${state.source.publishedAt ? dt(state.source.publishedAt) + (state.source.publishedBy ? ' por @' + esc(state.source.publishedBy) : '') : '–'}</dd>
+      <dt>Selo de atualização</dt><dd>🟢 até ${FRESH.greenH} h · 🟡 até ${FRESH.yellowH} h · 🔴 acima disso, contado a partir da extração (número no nome <code>Exportacao_&lt;número&gt;.csv</code> ou, sem ele, a última data da base).</dd>
+      <dt>Token</dt><dd>${getToken() ? 'Configurado neste computador' : 'Não configurado neste computador — necessário só para publicar'}</dd>
+    </dl></div>
   <div class="card mt"><h3>Tratamento da base</h3><div class="desc">O que acontece com a extração ao ser carregada</div>
     <ol class="steps">
       <li><b>Leitura</b> do CSV exportado do Senior WMS (UTF-8 ou Windows-1252, separador vírgula ou ponto e vírgula).</li>
@@ -729,6 +861,7 @@ function renderData(root) {
     </dl></div>`;
   hbarChart($('#c-opall'), ops.map((s) => ({ label: s.value, value: s.n, tooltip: tt(s.value, [['', 'Pedidos', fmtInt(s.n)], ['', '% do marketplace', fmtPct(s.n / (A.length || 1))]]) })));
   bindDrop($('#drop2'));
+  $('#dPub').onclick = () => openPublish(false);
 }
 
 // ---------------------------------------------------------------- eventos
@@ -782,6 +915,9 @@ $('#scrim').addEventListener('click', () => { root.classList.remove('nav-open');
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && root.classList.contains('nav-open')) { root.classList.remove('nav-open'); syncMenuAria(); } });
 syncMenuAria();
 $('#btnUpload').addEventListener('click', () => $('#fileInput').click());
+$('#pubGo').addEventListener('click', doPublish);
+$('#pubLater').addEventListener('click', () => $('#pubDialog').close());
+$('#pubForget').addEventListener('click', () => { clearToken(); $('#pubTokenBox').hidden = false; $('#pubTokenOk').hidden = true; toast('Token removido deste computador.'); });
 $('#fileInput').addEventListener('change', (e) => { if (e.target.files[0]) handleFile(e.target.files[0]); e.target.value = ''; });
 $('#btnTheme').addEventListener('click', () => {
   const cur = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';

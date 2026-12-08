@@ -30,7 +30,7 @@
     <div class="side-foot">
       <div class="src" id="srcInfo">Nenhuma base carregada</div>
       <div class="side-actions">
-        <button class="icon-btn" id="btnUpload" title="Carregar nova extração (CSV do WMS)" aria-label="Carregar nova extração">
+        <button class="icon-btn" id="btnUpload" title="Importar nova base (CSV do WMS)" aria-label="Importar nova base">
           <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M8 3h11l7 7v17a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" fill="#1d7a46"/><path d="M19 3v5a2 2 0 0 0 2 2h5z" fill="#5fbf86"/><path d="M11.5 15l3.2 4.5-3.4 4.5h2.6l2.1-3 2.1 3h2.6l-3.4-4.5 3.2-4.5h-2.6l-1.9 2.8-1.9-2.8z" fill="#fff"/></svg>
         </button>
         <button class="icon-btn" id="btnTheme" title="Alternar tema claro/escuro" aria-label="Alternar tema">
@@ -52,7 +52,7 @@
         <h1 id="viewTitle">Visão geral</h1>
         <div class="subtitle" id="viewSub">Pedidos marketplace · data de referência: <b>Emitido em</b> · SLA D+2 (48h)</div>
       </div>
-      <div class="stamp" id="stamp"></div>
+      <div class="status" id="status"></div>
     </header>
 
     <section class="filters" id="filters" hidden>
@@ -78,6 +78,7 @@
       <button class="btn-link" id="fReset">Limpar filtros</button>
     </section>
 
+    <div class="banner" id="banner" hidden></div>
     <div id="content">
       <div class="empty" id="empty" hidden>
         <div class="drop" id="drop">
@@ -99,6 +100,27 @@
   </main>
 </div>
 <div class="loading" id="loading" hidden>Processando base…</div>
+<div class="toast" id="toast" role="status" hidden></div>
+<dialog class="dialog" id="pubDialog" aria-labelledby="pubTitle">
+  <div class="dlg-head"><img src="assets/logo.svg" alt="" width="32" height="32"><h2 id="pubTitle">Publicar base para o time</h2></div>
+  <p id="pubIntro" class="dlg-text"></p>
+  <div id="pubTokenOk" class="dlg-ok" hidden>✓ Este computador já tem o token de publicação. <button type="button" class="btn-link" id="pubForget">Remover token</button></div>
+  <div id="pubTokenBox">
+    <label class="dlg-label" for="pubToken">Token de publicação do GitHub</label>
+    <input type="password" class="search dlg-input" id="pubToken" autocomplete="off" spellcheck="false" placeholder="github_pat_…">
+    <label class="dlg-check"><input type="checkbox" id="pubRemember" checked> Lembrar neste computador</label>
+    <details class="dlg-help"><summary>Como gerar o token</summary>
+      <ol>
+        <li>No GitHub, logado como dono do repositório, abra <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Settings › Developer settings › Fine-grained tokens › Generate new token</a>.</li>
+        <li><b>Repository access:</b> Only select repositories → <code id="pubRepo"></code>.</li>
+        <li><b>Permissions › Contents:</b> Read and write. Nada além disso.</li>
+        <li>Escolha a validade, gere e cole aqui. O token fica só neste computador.</li>
+      </ol></details>
+  </div>
+  <p class="dlg-err" id="pubErr" hidden></p>
+  <p class="note">Vai para o repositório só a base tratada: pedidos MARKETPLACE, sem o campo Destinatário. Cada publicação substitui a anterior.</p>
+  <div class="dlg-actions"><button type="button" class="btn" id="pubLater">Agora não</button><button type="button" class="btn primary" id="pubGo">Publicar para o time</button></div>
+</dialog>
 <script type="module" src="js/app.js"></script>
 </body>
 </html>
